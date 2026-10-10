@@ -1034,9 +1034,14 @@ with_driver_using_cl = [
   with_kosmickrisp_vk,
 ].contains(true)
 
+# vtn_bindgen2 serializes NIR with the host's struct layout, so a cross build
+# that can run host binaries builds it for the host, even with a system mesa_clc
+build_vtn_bindgen2_for_host = meson.is_cross_build() and meson.can_run_host_binaries()
 if get_option('mesa-clc') == 'system'
   prog_mesa_clc = find_program('mesa_clc', native : true)
-  prog_vtn_bindgen2 = find_program('vtn_bindgen2', native : true)
+  if not build_vtn_bindgen2_for_host
+    prog_vtn_bindgen2 = find_program('vtn_bindgen2', native : true)
+  endif
   # Even with mesa-clc already built, rusticl still needs clc.
   with_clc = with_gallium_rusticl
 else

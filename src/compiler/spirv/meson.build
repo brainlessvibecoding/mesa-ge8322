@@ -79,8 +79,8 @@ spirv2nir = executable(
   install : with_tools.contains('nir'),
 )
 
-if get_option('mesa-clc') != 'system' and (with_driver_using_cl or \
-                                           get_option('install-mesa-clc'))
+if (get_option('mesa-clc') != 'system' or build_vtn_bindgen2_for_host) and \
+   (with_driver_using_cl or get_option('install-mesa-clc'))
    prog_vtn_bindgen2 = executable(
      'vtn_bindgen2',
      ['vtn_bindgen2.c'],

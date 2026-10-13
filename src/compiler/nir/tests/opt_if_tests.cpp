@@ -341,3 +341,43 @@ TEST_P(nir_opt_if_merge_test, opt_if_merge)
    ASSERT_EQ(exec_list_length((&nir_if_first_then_block(next_if)->instr_list)), instr_in_2nd_then);
    ASSERT_EQ(exec_list_length((&nir_if_first_else_block(next_if)->instr_list)), instr_in_2nd_else);
 }
+
+TEST_F(nir_opt_if_test, opt_if_evaluate_condition_use_many_ifs)
+{
+   /* With more than 32 uses, the uses of a condition within an if are found
+    * through an index of its uses sorted by block: those within each branch
+    * must still be replaced, and the one after the ifs kept.
+    */
+   nir_def *cond = nir_ieq_imm(b, in_def, 1);
+   nir_def *in_then[40];
+   nir_def *in_else[40];
+
+   for (unsigned i = 0; i < ARRAY_SIZE(in_then); i++) {
+      nir_push_if(b, cond);
+      in_then[i] = nir_b2i32(b, cond);
+      nir_store_var(b, out_var, in_then[i], 1);
+      nir_push_else(b, NULL);
+      in_else[i] = nir_b2i32(b, cond);
+      nir_store_var(b, out_var, in_else[i], 1);
+      nir_pop_if(b, NULL);
+   }
+
+   nir_def *after = nir_b2i32(b, cond);
+   nir_store_var(b, out_var, after, 1);
+
+   ASSERT_TRUE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false));
+
+   nir_validate_shader(b->shader, NULL);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(in_then); i++) {
+      nir_src *then_src = &nir_def_as_alu(in_then[i])->src[0].src;
+      nir_src *else_src = &nir_def_as_alu(in_else[i])->src[0].src;
+
+      ASSERT_TRUE(nir_src_is_const(*then_src));
+      EXPECT_TRUE(nir_src_as_bool(*then_src));
+      ASSERT_TRUE(nir_src_is_const(*else_src));
+      EXPECT_FALSE(nir_src_as_bool(*else_src));
+   }
+
+   EXPECT_EQ(nir_def_as_alu(after)->src[0].src.ssa, cond);
+}

@@ -26,6 +26,100 @@
 #include "nir_constant_expressions.h"
 #include "nir_control_flow.h"
 #include "nir_loop_analyze.h"
+#include "util/hash_table.h"
+#include "util/u_dynarray.h"
+
+/* With many ifs on one condition (one per buffer access, say), walking all
+ * uses of the condition for each if is quadratic in their number. The uses of
+ * such a def are sorted by the index of the block their value is read in, so
+ * that a range of indices finds the ones within an if.
+ */
+struct indexed_use {
+   unsigned block_index;
+   nir_src *src;
+};
+
+#define USE_INDEX_MIN_USES 32
+
+static unsigned
+use_block_index(nir_src *src)
+{
+   return nir_cursor_current_block(nir_before_src(src))->index;
+}
+
+static int
+compare_indexed_uses(const void *a, const void *b)
+{
+   const struct indexed_use *use_a = a;
+   const struct indexed_use *use_b = b;
+
+   return (use_a->block_index > use_b->block_index) -
+          (use_a->block_index < use_b->block_index);
+}
+
+/* The uses of def sorted by block index, or NULL if it has few enough to walk
+ * them all.
+ */
+static struct util_dynarray *
+get_indexed_uses(struct hash_table *use_index, nir_def *def)
+{
+   struct hash_entry *entry = _mesa_hash_table_search(use_index, def);
+   if (entry)
+      return entry->data;
+
+   unsigned count = 0;
+   nir_foreach_use_including_if(src, def) {
+      if (++count > USE_INDEX_MIN_USES)
+         break;
+   }
+
+   struct util_dynarray *uses = NULL;
+   if (count > USE_INDEX_MIN_USES) {
+      uses = ralloc(use_index, struct util_dynarray);
+      util_dynarray_init(uses, uses);
+
+      nir_foreach_use_including_if(src, def) {
+         struct indexed_use use = {
+            .block_index = use_block_index(src),
+            .src = src,
+         };
+         util_dynarray_append(uses, use);
+      }
+
+      qsort(util_dynarray_begin(uses),
+            util_dynarray_num_elements(uses, struct indexed_use),
+            sizeof(struct indexed_use), compare_indexed_uses);
+   }
+
+   _mesa_hash_table_insert(use_index, def, uses);
+   return uses;
+}
+
+/* The first of the sorted uses in a block of index first or later. */
+static struct indexed_use *
+first_indexed_use(struct util_dynarray *uses, unsigned first)
+{
+   struct indexed_use *begin = util_dynarray_begin(uses);
+   unsigned lo = 0;
+   unsigned hi = util_dynarray_num_elements(uses, struct indexed_use);
+
+   while (lo < hi) {
+      unsigned mid = (lo + hi) / 2;
+
+      if (begin[mid].block_index < first)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+
+   return begin + lo;
+}
+
+#define foreach_indexed_use_in_range(use, uses, first, last)                  \
+   for (struct indexed_use *use = first_indexed_use(uses, first);            \
+        use < (struct indexed_use *)util_dynarray_end(uses) &&               \
+        use->block_index <= (last);                                          \
+        use++)
 
 static nir_def *clone_alu_and_replace_src_defs(nir_builder *b,
                                                const nir_alu_instr *alu,
@@ -1013,14 +1107,33 @@ evaluate_condition_use(nir_builder *b, nir_if *nif, nir_src *use_src,
 }
 
 static bool
-opt_if_evaluate_condition_use(nir_builder *b, nir_if *nif)
+opt_if_evaluate_condition_use(nir_builder *b, nir_if *nif,
+                              struct hash_table *use_index)
 {
    bool progress = false;
 
+   /* Past the if, a use is dominated by a branch only if the other branch
+    * jumps away; otherwise only the uses within the branches can be evaluated,
+    * and for a def with many uses those are found by their block indices.
+    */
+   const bool within = !nir_block_ends_in_jump(nir_if_last_then_block(nif)) &&
+                       !nir_block_ends_in_jump(nir_if_last_else_block(nif));
+   const unsigned first = nir_if_first_then_block(nif)->index;
+   const unsigned last = nir_if_last_else_block(nif)->index;
+
    /* Evaluate any uses of the if condition inside the if branches */
-   nir_foreach_use_including_if_safe(use_src, nif->condition.ssa) {
-      if (!(nir_src_is_if(use_src) && nir_src_use_if(use_src) == nif))
-         progress |= evaluate_condition_use(b, nif, use_src, false, either_branch);
+   nir_def *cond = nif->condition.ssa;
+   struct util_dynarray *uses = within ? get_indexed_uses(use_index, cond) : NULL;
+   if (uses) {
+      foreach_indexed_use_in_range(use, uses, first, last) {
+         if (use->src->ssa == cond)
+            progress |= evaluate_condition_use(b, nif, use->src, false, either_branch);
+      }
+   } else {
+      nir_foreach_use_including_if_safe(use_src, cond) {
+         if (!(nir_src_is_if(use_src) && nir_src_use_if(use_src) == nif))
+            progress |= evaluate_condition_use(b, nif, use_src, false, either_branch);
+      }
    }
 
    bool invert = false;
@@ -1039,9 +1152,19 @@ opt_if_evaluate_condition_use(nir_builder *b, nir_if *nif)
        * would have been replaced with a constant. See through the inot to
        * replace instances of x as well.
        */
-      nir_foreach_use_including_if_safe(use_src, alu->src[0].src.ssa) {
-         if (nir_src_is_if(use_src) || nir_src_use_instr(use_src) != &alu->instr)
-            progress |= evaluate_condition_use(b, nif, use_src, true, either_branch);
+      nir_def *x = alu->src[0].src.ssa;
+      uses = within ? get_indexed_uses(use_index, x) : NULL;
+      if (uses) {
+         foreach_indexed_use_in_range(use, uses, first, last) {
+            if (use->src->ssa == x &&
+                (nir_src_is_if(use->src) || nir_src_use_instr(use->src) != &alu->instr))
+               progress |= evaluate_condition_use(b, nif, use->src, true, either_branch);
+         }
+      } else {
+         nir_foreach_use_including_if_safe(use_src, x) {
+            if (nir_src_is_if(use_src) || nir_src_use_instr(use_src) != &alu->instr)
+               progress |= evaluate_condition_use(b, nif, use_src, true, either_branch);
+         }
       }
 
       invert = true;
@@ -1090,8 +1213,39 @@ opt_if_evaluate_condition_use(nir_builder *b, nir_if *nif)
 }
 
 static bool
+rewrite_comp_use_within_if(nir_builder *b, nir_if *nif, nir_src *use,
+                           nir_scalar scalar, nir_scalar new_scalar,
+                           nir_def **new_ssa)
+{
+   /* Only rewrite users which use only the new component. This is to avoid a
+    * situation where copy propagation will undo the rewrite and we risk an
+    * infinite loop.
+    *
+    * We could rewrite users which use a mix of the old and new components, but
+    * if nir_src_components_read() is incomplete, then we risk the new
+    * component actually being unused and some optimization later undoing the
+    * rewrite.
+    */
+   if (nir_src_components_read(use) != BITFIELD64_BIT(scalar.comp))
+      return false;
+
+   if (!*new_ssa) {
+      b->cursor = nir_before_cf_node(&nif->cf_node);
+      *new_ssa = nir_mov_scalar(b, new_scalar);
+      if (scalar.def->num_components > 1) {
+         nir_def *vec = nir_undef(b, scalar.def->num_components, scalar.def->bit_size);
+         *new_ssa = nir_vector_insert_imm(b, vec, *new_ssa, scalar.comp);
+      }
+   }
+
+   nir_src_rewrite(use, *new_ssa);
+   return true;
+}
+
+static bool
 rewrite_comp_uses_within_if(nir_builder *b, nir_if *nif, bool invert,
-                            nir_scalar scalar, nir_scalar new_scalar)
+                            nir_scalar scalar, nir_scalar new_scalar,
+                            struct hash_table *use_index)
 {
    bool progress = false;
 
@@ -1099,33 +1253,34 @@ rewrite_comp_uses_within_if(nir_builder *b, nir_if *nif, bool invert,
    nir_block *last = invert ? nir_if_last_else_block(nif) : nir_if_last_then_block(nif);
 
    nir_def *new_ssa = NULL;
+
+   /* The index sorts by the block a use reads in, the predecessor for a phi
+    * source: a candidate for the instructions within the branch.
+    */
+   struct util_dynarray *uses = get_indexed_uses(use_index, scalar.def);
+   if (uses) {
+      foreach_indexed_use_in_range(indexed, uses, first->index, last->index) {
+         nir_src *use = indexed->src;
+
+         if (use->ssa != scalar.def || nir_src_is_if(use) ||
+             nir_src_use_instr(use)->block->index < first->index ||
+             nir_src_use_instr(use)->block->index > last->index)
+            continue;
+
+         progress |= rewrite_comp_use_within_if(b, nif, use, scalar, new_scalar,
+                                                &new_ssa);
+      }
+
+      return progress;
+   }
+
    nir_foreach_use_safe(use, scalar.def) {
       if (nir_src_use_instr(use)->block->index < first->index ||
           nir_src_use_instr(use)->block->index > last->index)
          continue;
 
-      /* Only rewrite users which use only the new component. This is to avoid a
-       * situation where copy propagation will undo the rewrite and we risk an infinite
-       * loop.
-       *
-       * We could rewrite users which use a mix of the old and new components, but if
-       * nir_src_components_read() is incomplete, then we risk the new component actually being
-       * unused and some optimization later undoing the rewrite.
-       */
-      if (nir_src_components_read(use) != BITFIELD64_BIT(scalar.comp))
-         continue;
-
-      if (!new_ssa) {
-         b->cursor = nir_before_cf_node(&nif->cf_node);
-         new_ssa = nir_mov_scalar(b, new_scalar);
-         if (scalar.def->num_components > 1) {
-            nir_def *vec = nir_undef(b, scalar.def->num_components, scalar.def->bit_size);
-            new_ssa = nir_vector_insert_imm(b, vec, new_ssa, scalar.comp);
-         }
-      }
-
-      nir_src_rewrite(use, new_ssa);
-      progress = true;
+      progress |= rewrite_comp_use_within_if(b, nif, use, scalar, new_scalar,
+                                             &new_ssa);
    }
 
    return progress;
@@ -1147,7 +1302,8 @@ rewrite_comp_uses_within_if(nir_builder *b, nir_if *nif, bool invert,
  *        use(d)
  */
 static bool
-opt_if_rewrite_uniform_uses(nir_builder *b, nir_if *nif, nir_scalar cond, unsigned iand_depth)
+opt_if_rewrite_uniform_uses(nir_builder *b, nir_if *nif, nir_scalar cond,
+                            unsigned iand_depth, struct hash_table *use_index)
 {
    bool progress = false;
 
@@ -1156,8 +1312,10 @@ opt_if_rewrite_uniform_uses(nir_builder *b, nir_if *nif, nir_scalar cond, unsign
 
    nir_op op = nir_scalar_alu_op(cond);
    if (op == nir_op_iand && iand_depth < 10) {
-      progress |= opt_if_rewrite_uniform_uses(b, nif, nir_scalar_chase_alu_src(cond, 0), iand_depth + 1);
-      progress |= opt_if_rewrite_uniform_uses(b, nif, nir_scalar_chase_alu_src(cond, 1), iand_depth + 1);
+      progress |= opt_if_rewrite_uniform_uses(b, nif, nir_scalar_chase_alu_src(cond, 0),
+                                              iand_depth + 1, use_index);
+      progress |= opt_if_rewrite_uniform_uses(b, nif, nir_scalar_chase_alu_src(cond, 1),
+                                              iand_depth + 1, use_index);
       return progress;
    }
 
@@ -1172,7 +1330,8 @@ opt_if_rewrite_uniform_uses(nir_builder *b, nir_if *nif, nir_scalar cond, unsign
          continue;
 
       if (nir_scalar_is_const(src_uni))
-         return rewrite_comp_uses_within_if(b, nif, op == nir_op_ine, src_div, src_uni);
+         return rewrite_comp_uses_within_if(b, nif, op == nir_op_ine, src_div, src_uni,
+                                            use_index);
 
       if (!nir_scalar_is_intrinsic(src_uni))
          continue;
@@ -1188,9 +1347,11 @@ opt_if_rewrite_uniform_uses(nir_builder *b, nir_if *nif, nir_scalar cond, unsign
       if (!nir_scalar_equal(resolved_intrin_src, src_div))
          continue;
 
-      progress |= rewrite_comp_uses_within_if(b, nif, op == nir_op_ine, resolved_intrin_src, src_uni);
+      progress |= rewrite_comp_uses_within_if(b, nif, op == nir_op_ine, resolved_intrin_src, src_uni,
+                                              use_index);
       if (!nir_scalar_equal(intrin_src, resolved_intrin_src))
-         progress |= rewrite_comp_uses_within_if(b, nif, op == nir_op_ine, intrin_src, src_uni);
+         progress |= rewrite_comp_uses_within_if(b, nif, op == nir_op_ine, intrin_src, src_uni,
+                                                 use_index);
 
       return progress;
    }
@@ -1522,7 +1683,8 @@ opt_if_regs_cf_list(struct exec_list *cf_list)
  * not do anything to cause the metadata to become invalid.
  */
 static bool
-opt_if_safe_cf_list(nir_builder *b, struct exec_list *cf_list, nir_opt_if_options options)
+opt_if_safe_cf_list(nir_builder *b, struct exec_list *cf_list, nir_opt_if_options options,
+                    struct hash_table *use_index)
 {
    bool progress = false;
    foreach_list_typed(nir_cf_node, cf_node, node, cf_list) {
@@ -1532,11 +1694,11 @@ opt_if_safe_cf_list(nir_builder *b, struct exec_list *cf_list, nir_opt_if_option
 
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(cf_node);
-         progress |= opt_if_safe_cf_list(b, &nif->then_list, options);
-         progress |= opt_if_safe_cf_list(b, &nif->else_list, options);
-         progress |= opt_if_evaluate_condition_use(b, nif);
+         progress |= opt_if_safe_cf_list(b, &nif->then_list, options, use_index);
+         progress |= opt_if_safe_cf_list(b, &nif->else_list, options, use_index);
+         progress |= opt_if_evaluate_condition_use(b, nif, use_index);
          nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
-         progress |= opt_if_rewrite_uniform_uses(b, nif, cond, 0);
+         progress |= opt_if_rewrite_uniform_uses(b, nif, cond, 0, use_index);
          progress |= opt_if_phi_src_unused(b, nif);
          break;
       }
@@ -1544,8 +1706,12 @@ opt_if_safe_cf_list(nir_builder *b, struct exec_list *cf_list, nir_opt_if_option
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(cf_node);
          assert(!nir_loop_has_continue_construct(loop));
-         progress |= opt_if_safe_cf_list(b, &loop->body, options);
-         progress |= opt_split_alu_of_phi(b, loop, options);
+         progress |= opt_if_safe_cf_list(b, &loop->body, options, use_index);
+         if (opt_split_alu_of_phi(b, loop, options)) {
+            /* The split frees ALUs and adds uses, which the index misses. */
+            _mesa_hash_table_clear(use_index, NULL);
+            progress = true;
+         }
          break;
       }
 
@@ -1564,7 +1730,9 @@ nir_opt_if_impl(nir_function_impl *impl, nir_opt_if_options options)
    nir_metadata_require(impl,
                         nir_metadata_block_index | nir_metadata_dominance);
 
-   bool progress_safe = opt_if_safe_cf_list(&b, &impl->body, options);
+   struct hash_table *use_index = _mesa_pointer_hash_table_create(NULL);
+   bool progress_safe = opt_if_safe_cf_list(&b, &impl->body, options, use_index);
+   ralloc_free(use_index);
    nir_progress(progress_safe, impl, nir_metadata_control_flow);
 
    bool progress = opt_if_cf_list(&b, &impl->body, options);

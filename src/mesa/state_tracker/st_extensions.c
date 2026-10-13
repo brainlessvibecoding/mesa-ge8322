@@ -1217,6 +1217,18 @@ void st_init_extensions(struct pipe_screen *screen,
                              texture_mapping_compressed_fallback,
                              ARRAY_SIZE(texture_mapping_compressed_fallback),
                              PIPE_TEXTURE_2D, PIPE_BIND_SAMPLER_VIEW);
+
+   /* Sliced 3D ASTC textures are 3D textures of the 2D formats: unless the
+    * fallback decodes ASTC, the driver has to sample them itself.
+    */
+   if (extensions->KHR_texture_compression_astc_sliced_3d &&
+       screen->is_format_supported(screen, PIPE_FORMAT_ASTC_4x4_SRGB,
+                                   PIPE_TEXTURE_2D, 0, 0,
+                                   PIPE_BIND_SAMPLER_VIEW) &&
+       !screen->is_format_supported(screen, PIPE_FORMAT_ASTC_4x4_SRGB,
+                                    PIPE_TEXTURE_3D, 0, 0,
+                                    PIPE_BIND_SAMPLER_VIEW))
+      extensions->KHR_texture_compression_astc_sliced_3d = GL_FALSE;
    init_format_extensions(screen, extensions, vertex_mapping,
                           ARRAY_SIZE(vertex_mapping), PIPE_BUFFER,
                           PIPE_BIND_VERTEX_BUFFER);

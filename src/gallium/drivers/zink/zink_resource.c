@@ -1412,6 +1412,13 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
       if (!(vk_domain_from_heap(heap) & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
           !(heap == ZINK_HEAP_DEVICE_LOCAL_VISIBLE && screen->vis_vram_coherent))
          heap = zink_heap_from_domain_flags(alloc_info->flags & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, alloc_info->aflags);
+   } else if (heap == ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED &&
+              !zink_heap_is_cached(screen, ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED) &&
+              zink_heap_is_cached(screen, ZINK_HEAP_HOST_VISIBLE_CACHED)) {
+      /* Where host-cached memory is not coherent, staging buffers read back
+       * through it all the same: their maps flush and invalidate.
+       */
+      heap = ZINK_HEAP_HOST_VISIBLE_CACHED;
    }
 
    VkMemoryDedicatedAllocateInfo ded_alloc_info = {
@@ -1508,6 +1515,7 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
          heap = ZINK_HEAP_DEVICE_LOCAL;
          break;
       case ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED:
+      case ZINK_HEAP_HOST_VISIBLE_CACHED:
          heap = ZINK_HEAP_HOST_VISIBLE_COHERENT;
          break;
       default:
@@ -3252,7 +3260,7 @@ zink_buffer_map(struct pipe_context *pctx,
          goto success;
       usage |= PIPE_MAP_UNSYNCHRONIZED;
    } else if (((usage & PIPE_MAP_READ) && !(usage & PIPE_MAP_PERSISTENT) &&
-               ((screen->info.mem_props.memoryTypes[res->obj->bo->base.placement].propertyFlags & VK_STAGING_RAM) != VK_STAGING_RAM)) ||
+               !(screen->info.mem_props.memoryTypes[res->obj->bo->base.placement].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) ||
               !res->obj->host_visible || force_staging) {
       /* any read, non-HV write, or unmappable that reaches this point needs staging */
       if ((usage & PIPE_MAP_READ) || !res->obj->host_visible || res->base.b.flags & PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY || force_staging) {
@@ -3443,6 +3451,12 @@ zink_image_map(struct pipe_context *pctx,
       }
 
       ptr = map_resource(screen, staging_res);
+      if (ptr && (usage & PIPE_MAP_READ) && !staging_res->obj->coherent) {
+         VkMappedMemoryRange range = zink_resource_init_mem_range(screen, staging_res->obj, staging_res->obj->offset,
+                                                                  staging_res->obj->size);
+         if (VKSCR(InvalidateMappedMemoryRanges)(screen->dev, 1, &range) != VK_SUCCESS)
+            mesa_loge("ZINK: vkInvalidateMappedMemoryRanges failed");
+      }
    } else {
       assert(res->linear);
       ptr = map_resource(screen, res);

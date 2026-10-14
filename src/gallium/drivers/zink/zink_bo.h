@@ -30,7 +30,6 @@
 #include "zink_batch.h"
 
 #define VK_VIS_VRAM (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
-#define VK_STAGING_RAM (VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
 #define VK_LAZY_VRAM (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
 
 static ALWAYS_INLINE bool
@@ -74,6 +73,9 @@ vk_domain_from_heap(enum zink_heap heap)
    case ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED:
       domains = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
       break;
+   case ZINK_HEAP_HOST_VISIBLE_CACHED:
+      domains = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+      break;
    default:
       break;
    }
@@ -96,6 +98,17 @@ zink_heap_from_domain_flags(VkMemoryPropertyFlags domains, enum zink_alloc_flag 
       return ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED;
 
    return ZINK_HEAP_HOST_VISIBLE_COHERENT;
+}
+
+/* whether the memory types of a heap are host-cached; missing heaps hold
+ * those of a fallback heap
+ */
+static ALWAYS_INLINE bool
+zink_heap_is_cached(struct zink_screen *screen, enum zink_heap heap)
+{
+   return screen->heap_count[heap] &&
+          (screen->info.mem_props.memoryTypes[screen->heap_map[heap][0]].propertyFlags &
+           VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
 }
 
 static ALWAYS_INLINE unsigned

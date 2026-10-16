@@ -1315,7 +1315,7 @@ dri_query_dma_buf_modifiers(struct dri_screen *screen, int fourcc, int max,
          if (!native_sampling && external_only) {
             /* To support it using YUV lowering, we need it to be samplerExternalOES.
              */
-            for (int i = 0; i < *count; i++)
+            for (int i = 0; i < MIN2(max, *count); i++)
                external_only[i] = true;
          }
       } else {

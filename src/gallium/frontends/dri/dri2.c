@@ -1235,6 +1235,52 @@ dri2_from_planar(struct dri_image *image, int plane, void *loaderPrivate)
    return img;
 }
 
+/* A YUV format that is imported as an image of each plane takes the
+ * modifiers that all of its planes' formats take.
+ */
+static void
+query_plane_modifiers(struct pipe_screen *pscreen,
+                      const struct dri2_format_mapping *map, int max,
+                      uint64_t *modifiers, int *count)
+{
+   uint64_t *plane_mods;
+   int num_mods = 0;
+
+   *count = 0;
+   for (int i = 0; i < map->nplanes; i++) {
+      if (map->planes[i].dri_format == __DRI_IMAGE_FORMAT_NONE)
+         return;
+   }
+
+   pscreen->query_dmabuf_modifiers(pscreen, map->planes[0].dri_format, 0,
+                                   NULL, NULL, &num_mods);
+   if (num_mods == 0)
+      return;
+   plane_mods = MALLOC(num_mods * sizeof(*plane_mods));
+   if (!plane_mods)
+      return;
+   pscreen->query_dmabuf_modifiers(pscreen, map->planes[0].dri_format,
+                                   num_mods, plane_mods, NULL, &num_mods);
+
+   for (int i = 0; i < num_mods; i++) {
+      bool supported = true;
+
+      for (int p = 1; p < map->nplanes && supported; p++) {
+         supported = !pscreen->is_dmabuf_modifier_supported ||
+                     pscreen->is_dmabuf_modifier_supported(pscreen,
+                                                           plane_mods[i],
+                                                           map->planes[p].dri_format,
+                                                           NULL);
+      }
+      if (!supported)
+         continue;
+      if (*count < max)
+         modifiers[*count] = plane_mods[i];
+      (*count)++;
+   }
+   FREE(plane_mods);
+}
+
 bool
 dri_query_dma_buf_modifiers(struct dri_screen *screen, int fourcc, int max,
                              uint64_t *modifiers, unsigned int *external_only,
@@ -1260,6 +1306,12 @@ dri_query_dma_buf_modifiers(struct dri_screen *screen, int fourcc, int max,
       if (pscreen->query_dmabuf_modifiers != NULL) {
          pscreen->query_dmabuf_modifiers(pscreen, format, max, modifiers,
                                          external_only, count);
+         /* A driver that knows nothing of a YUV format, such as zink, lists
+          * no modifiers for it, although the format is imported plane by
+          * plane in formats that the driver supports.
+          */
+         if (*count == 0 && !native_sampling && util_format_is_yuv(format))
+            query_plane_modifiers(pscreen, map, max, modifiers, count);
          if (!native_sampling && external_only) {
             /* To support it using YUV lowering, we need it to be samplerExternalOES.
              */

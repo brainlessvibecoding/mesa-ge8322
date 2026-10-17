@@ -58,6 +58,10 @@ compare_is_not_vectorizable(nir_intrinsic_instr *a, nir_intrinsic_instr *b)
    if (sem0.location != sem1.location)
       return sem0.location > sem1.location ? 1 : -1;
 
+   /* The two colors of dual-source blending share a location. */
+   if (sem0.dual_source_blend_index != sem1.dual_source_blend_index)
+      return sem0.dual_source_blend_index > sem1.dual_source_blend_index ? 1 : -1;
+
    /* The mediump flag isn't mergable. */
    if (sem0.medium_precision != sem1.medium_precision)
       return sem0.medium_precision > sem1.medium_precision ? 1 : -1;
@@ -470,8 +474,8 @@ vectorize_batch(struct util_dynarray *io_instructions, bool allow_holes)
     * groups of vectorizable instructions can occur in this array.
     * The reason why 2 groups would be incompatible is that they
     * could have a different intrinsic, indirect index, array index,
-    * vertex index, barycentrics, or location. Each group is vectorized
-    * separately.
+    * vertex index, barycentrics, location, or dual-source blend index.
+    * Each group is vectorized separately.
     *
     * This reorders instructions in the array, but not in the shader.
     */

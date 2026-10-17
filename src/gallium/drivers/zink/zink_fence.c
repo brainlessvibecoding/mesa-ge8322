@@ -29,6 +29,7 @@
 #include "zink_screen.h"
 
 #include "util/os_file.h"
+#include "util/os_time.h"
 #include "util/set.h"
 #include "util/timespec.h"
 #include "util/u_memory.h"
@@ -36,6 +37,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <vulkan/vulkan_win32.h>
+#else
+#include "util/libsync.h"
 #endif
 
 static void
@@ -51,6 +54,8 @@ destroy_fence(struct zink_screen *screen, struct zink_tc_fence *mfence)
    tc_unflushed_batch_token_reference(&mfence->tc_token, NULL);
    if (mfence->sem)
       VKSCR(DestroySemaphore)(screen->dev, mfence->sem, NULL);
+   if (mfence->sync_fd >= 0)
+      close(mfence->sync_fd);
    FREE(mfence);
 }
 
@@ -62,6 +67,7 @@ zink_create_tc_fence(void)
       return NULL;
    pipe_reference_init(&mfence->reference, 1);
    util_queue_fence_init(&mfence->ready);
+   mfence->sync_fd = -1;
    return mfence;
 }
 
@@ -161,6 +167,15 @@ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct 
 
    if (screen->device_lost)
       return true;
+
+#ifndef _WIN32
+   /* the semaphore of an imported sync file cannot be waited on the cpu */
+   if (mfence->sync_fd >= 0) {
+      int timeout_ms = timeout_ns == OS_TIMEOUT_INFINITE ? -1 :
+                       MIN2(DIV_ROUND_UP(timeout_ns, 1000000), INT_MAX);
+      return sync_wait(mfence->sync_fd, timeout_ms) == 0;
+   }
+#endif
 
    if (pctx && mfence->deferred_ctx == pctx) {
       if (mfence->fence == ctx->deferred_fence &&
@@ -377,6 +392,10 @@ zink_create_fence_fd(struct pipe_context *pctx, struct pipe_fence_handle **pfenc
       mesa_loge("ZINK: vkImportSemaphoreFdKHR failed (%s)", vk_Result_to_str(result));
       goto fail_sem_import;
    }
+
+   /* the import took dup_fd: keep another for waits on the cpu */
+   if (type == PIPE_FD_TYPE_NATIVE_SYNC)
+      mfence->sync_fd = os_dupfd_cloexec(fd);
 
    *pfence = (struct pipe_fence_handle *)mfence;
    return;

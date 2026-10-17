@@ -297,6 +297,8 @@ struct zink_tc_fence {
    struct zink_fence *fence;
    /* for use with semaphore/imported fences */
    VkSemaphore sem;
+   /* an imported sync file, which waits on the cpu go to */
+   int sync_fd;
 };
 
 /* a fence is actually a zink_batch_state, but these are split out for logical consistency */

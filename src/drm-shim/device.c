@@ -431,8 +431,8 @@ drm_shim_bo_get_mmap_offset(struct shim_fd *shim_fd, struct shim_bo *bo)
 }
 
 void
-drm_shim_init_iomem_region(off64_t offset, size_t size,
-                           void *(*mmap_handler)(size_t, int, int, off64_t))
+drm_shim_init_iomem_region(int64_t offset, size_t size,
+                           void *(*mmap_handler)(size_t, int, int, int64_t))
 {
    shim_device.iomem_region.mmap = mmap_handler;
    shim_device.iomem_region.start = offset;
@@ -444,7 +444,7 @@ drm_shim_init_iomem_region(off64_t offset, size_t size,
  */
 void *
 drm_shim_mmap(struct shim_fd *shim_fd, size_t length, int prot, int flags,
-              int fd, off64_t offset)
+              int fd, int64_t offset)
 {
    if (shim_device.iomem_region.mmap &&
        offset >= shim_device.iomem_region.start &&

@@ -57,6 +57,25 @@
 
 #define REAL_FUNCTION_POINTER(x) __typeof__(x) *real_##x
 
+/* glibc has separate large file entry points (open64() and so on) that need
+ * interposing too.  In musl, off_t is always 64-bit and those names are macros
+ * for the plain functions.
+ */
+#ifdef __GLIBC__
+#define HAS_LFS64 1
+#else
+#define HAS_LFS64 0
+#endif
+
+/* POSIX and musl declare the ioctl request as an int, glibc as an unsigned
+ * long.
+ */
+#ifdef __GLIBC__
+typedef unsigned long ioctl_request_t;
+#else
+typedef int ioctl_request_t;
+#endif
+
 static simple_mtx_t shim_lock = SIMPLE_MTX_INITIALIZER;
 struct set *opendir_set;
 bool drm_shim_debug;
@@ -74,13 +93,15 @@ REAL_FUNCTION_POINTER(fcntl);
 REAL_FUNCTION_POINTER(fopen);
 REAL_FUNCTION_POINTER(ioctl);
 REAL_FUNCTION_POINTER(mmap);
-REAL_FUNCTION_POINTER(mmap64);
 REAL_FUNCTION_POINTER(open);
 REAL_FUNCTION_POINTER(opendir);
 REAL_FUNCTION_POINTER(readdir);
-REAL_FUNCTION_POINTER(readdir64);
 REAL_FUNCTION_POINTER(readlink);
 REAL_FUNCTION_POINTER(realpath);
+#if HAS_LFS64
+REAL_FUNCTION_POINTER(mmap64);
+REAL_FUNCTION_POINTER(readdir64);
+#endif
 
 #define HAS_XSTAT __GLIBC__ == 2 && __GLIBC_MINOR__ < 33
 
@@ -91,9 +112,11 @@ REAL_FUNCTION_POINTER(__fxstat);
 REAL_FUNCTION_POINTER(__fxstat64);
 #else
 REAL_FUNCTION_POINTER(stat);
-REAL_FUNCTION_POINTER(stat64);
 REAL_FUNCTION_POINTER(fstat);
+#if HAS_LFS64
+REAL_FUNCTION_POINTER(stat64);
 REAL_FUNCTION_POINTER(fstat64);
+#endif
 #endif
 
 #define STRINGIZE2(x) #x
@@ -190,13 +213,15 @@ get_function_pointers(void)
    GET_FUNCTION_POINTER(fopen);
    GET_FUNCTION_POINTER(ioctl);
    GET_FUNCTION_POINTER(mmap);
-   GET_FUNCTION_POINTER(mmap64);
    GET_FUNCTION_POINTER(open);
    GET_FUNCTION_POINTER(opendir);
    GET_FUNCTION_POINTER(readdir);
-   GET_FUNCTION_POINTER(readdir64);
    GET_FUNCTION_POINTER(readlink);
    GET_FUNCTION_POINTER(realpath);
+#if HAS_LFS64
+   GET_FUNCTION_POINTER(mmap64);
+   GET_FUNCTION_POINTER(readdir64);
+#endif
 
 #if HAS_XSTAT
    GET_FUNCTION_POINTER(__xstat);
@@ -205,9 +230,11 @@ get_function_pointers(void)
    GET_FUNCTION_POINTER(__fxstat64);
 #else
    GET_FUNCTION_POINTER(stat);
-   GET_FUNCTION_POINTER(stat64);
    GET_FUNCTION_POINTER(fstat);
+#if HAS_LFS64
+   GET_FUNCTION_POINTER(stat64);
    GET_FUNCTION_POINTER(fstat64);
+#endif
 #endif
 }
 
@@ -341,8 +368,10 @@ PUBLIC FILE *fopen(const char *path, const char *mode)
 
    return real_fopen(path, mode);
 }
+#if HAS_LFS64
 PUBLIC FILE *fopen64(const char *path, const char *mode)
    __attribute__((alias("fopen")));
+#endif
 
 /* Intercepts access(render_node_path) to trick drmGetMinorType */
 PUBLIC int access(const char *path, int mode)
@@ -388,6 +417,7 @@ PUBLIC int open(const char *path, int flags, ...)
 
    return fd;
 }
+#if HAS_LFS64
 PUBLIC int open64(const char*, int, ...) __attribute__((alias("open")));
 
 /* __open64_2 isn't declared unless _FORTIFY_SOURCE is defined. */
@@ -396,6 +426,7 @@ PUBLIC int __open64_2(const char *path, int flags)
 {
    return open(path, flags, 0);
 }
+#endif
 
 PUBLIC int close(int fd)
 {
@@ -558,6 +589,7 @@ PUBLIC int stat(const char* path, struct stat* stat_buf)
    return 0;
 }
 
+#if HAS_LFS64
 PUBLIC int stat64(const char* path, struct stat64* stat_buf)
 {
    init_shim();
@@ -595,6 +627,7 @@ PUBLIC int stat64(const char* path, struct stat64* stat_buf)
 
    return 0;
 }
+#endif
 
 PUBLIC int fstat(int fd, struct stat* stat_buf)
 {
@@ -612,6 +645,7 @@ PUBLIC int fstat(int fd, struct stat* stat_buf)
    return 0;
 }
 
+#if HAS_LFS64
 PUBLIC int fstat64(int fd, struct stat64* stat_buf)
 {
    get_function_pointers();
@@ -627,6 +661,7 @@ PUBLIC int fstat64(int fd, struct stat64* stat_buf)
 
    return 0;
 }
+#endif
 #endif
 
 /* Tracks if the opendir was on /dev/dri. */
@@ -681,6 +716,7 @@ readdir(DIR *dir)
    return ent;
 }
 
+#if HAS_LFS64
 /* If we're looking at /dev/dri, add our render node to the list
  * before the real entries in the directory.
  */
@@ -708,6 +744,7 @@ readdir64(DIR *dir)
 
    return ent;
 }
+#endif
 
 /* Cleans up tracking of opendir("/dev/dri") */
 PUBLIC int
@@ -783,7 +820,7 @@ realpath(const char *path, char *resolved_path)
  * our DRM fd to drm_shim_ioctl().
  */
 PUBLIC int
-ioctl(int fd, unsigned long request, ...)
+ioctl(int fd, ioctl_request_t request, ...)
 {
    get_function_pointers();
 
@@ -796,7 +833,7 @@ ioctl(int fd, unsigned long request, ...)
    if (!shim_fd)
       return real_ioctl(fd, request, arg);
 
-   return drm_shim_ioctl(fd, request, arg);
+   return drm_shim_ioctl(fd, (unsigned int)request, arg);
 }
 
 /* Gallium uses this to dup the incoming fd on gbm screen creation */
@@ -862,6 +899,7 @@ mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
    return real_mmap(addr, length, prot, flags, fd, offset);
 }
 
+#if HAS_LFS64
 PUBLIC void *
 mmap64(void* addr, size_t length, int prot, int flags, int fd, off64_t offset)
 {
@@ -873,6 +911,7 @@ mmap64(void* addr, size_t length, int prot, int flags, int fd, off64_t offset)
 
    return real_mmap64(addr, length, prot, flags, fd, offset);
 }
+#endif
 
 void
 drm_shim_pci_device_setup(uint16_t vendor_id, uint16_t device_id,
@@ -948,6 +987,7 @@ drm_shim_platform_device_setup(const char *driver_name, const char *fullname, co
    free(uevent_content);
 }
 
+#ifdef __GLIBC__
 /* 32-bit glibc with _TIME_BITS=64 redirects callers of stat/fstat/ioctl to
  * these symbols.  This file is built with _TIME_BITS=64 on such systems, so
  * struct stat here already has the time64 layout.  The headers rename plain
@@ -997,3 +1037,4 @@ __fcntl_time64(int fd, int cmd, ...)
    va_end(args);
    return shim_plain_fcntl64(fd, cmd, arg);
 }
+#endif

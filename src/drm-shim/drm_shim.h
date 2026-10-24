@@ -46,9 +46,9 @@ struct shim_device {
 
    /* IOMEM region */
    struct {
-      off64_t start;
+      int64_t start;
       size_t size;
-      void *(*mmap)(size_t length, int prot, int flags, off64_t offset);
+      void *(*mmap)(size_t length, int prot, int flags, int64_t offset);
    } iomem_region;
 
    /* Lock for fd_map and mem_heap. */
@@ -107,7 +107,7 @@ void drm_shim_fd_unregister(int fd);
 struct shim_fd *drm_shim_fd_lookup(int fd);
 int drm_shim_ioctl(int fd, unsigned long request, void *arg);
 void *drm_shim_mmap(struct shim_fd *shim_fd, size_t length, int prot, int flags,
-                    int fd, off64_t offset);
+                    int fd, int64_t offset);
 
 int drm_shim_bo_init(struct shim_bo *bo, size_t size);
 void drm_shim_bo_get(struct shim_bo *bo);
@@ -116,8 +116,8 @@ struct shim_bo *drm_shim_bo_lookup(struct shim_fd *shim_fd, int handle);
 int drm_shim_bo_get_handle(struct shim_fd *shim_fd, struct shim_bo *bo);
 uint64_t drm_shim_bo_get_mmap_offset(struct shim_fd *shim_fd,
                                      struct shim_bo *bo);
-void drm_shim_init_iomem_region(off64_t offset, size_t size,
-                                void *(*mmap_handler)(size_t, int, int, off64_t));
+void drm_shim_init_iomem_region(int64_t offset, size_t size,
+                                void *(*mmap_handler)(size_t, int, int, int64_t));
 
 /* driver-specific hooks. */
 void drm_shim_driver_init(void);

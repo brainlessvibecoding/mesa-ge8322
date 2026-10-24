@@ -764,6 +764,19 @@ intrinsic_fp_class(const nir_intrinsic_instr *intrin)
    }
    case nir_intrinsic_load_front_face_fsign:
       return FP_CLASS_POS_ONE | FP_CLASS_NEG_ONE;
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input: {
+      /* gl_FragCoord.xy, for drivers that read it as an input. */
+      const nir_shader *shader = intrin->instr.block->impl->function->shader;
+      if (shader->info.stage != MESA_SHADER_FRAGMENT ||
+          nir_intrinsic_io_semantics(intrin).location != VARYING_SLOT_POS ||
+          nir_intrinsic_component(intrin) + intrin->def.num_components > 2)
+         return FP_CLASS_UNKNOWN;
+      FALLTHROUGH;
+   }
+   case nir_intrinsic_load_frag_coord_xy:
+      /* Window coordinates of a fragment are never negative. */
+      return FP_CLASS_POS_ZERO | FP_CLASS_ANY_POS_FINITE | FP_CLASS_NON_INTEGRAL;
    default:
       return FP_CLASS_UNKNOWN;
    }

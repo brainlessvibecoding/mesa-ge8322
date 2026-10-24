@@ -41,6 +41,42 @@ protected:
    }
 };
 
+class frag_coord_fp_class_test : public nir_test {
+protected:
+   frag_coord_fp_class_test()
+      : nir_test::nir_test("frag_coord_fp_class_test", MESA_SHADER_FRAGMENT)
+   {
+   }
+
+   fp_class_mask fp_class(const nir_def *def)
+   {
+      nir_fp_analysis_state state = nir_create_fp_analysis_state(b->impl);
+      fp_class_mask mask = nir_analyze_fp_class(&state, def);
+      nir_free_fp_analysis_state(&state);
+      return mask;
+   }
+
+   static void set_input(nir_def *def, unsigned location, unsigned component)
+   {
+      nir_intrinsic_instr *intrin = nir_def_as_intrinsic(def);
+      nir_io_semantics sem = {};
+
+      sem.location = location;
+      nir_intrinsic_set_component(intrin, component);
+      nir_intrinsic_set_io_semantics(intrin, sem);
+   }
+
+   nir_def *load_input(unsigned location, unsigned component,
+                       unsigned num_components)
+   {
+      nir_def *def =
+         nir_load_input(b, num_components, 32, nir_imm_int(b, 0));
+
+      set_input(def, location, component);
+      return def;
+   }
+};
+
 static bool
 is_used_once(const nir_def *def)
 {
@@ -459,4 +495,46 @@ TEST_F(ssa_def_bits_used_test, bcsel_iand)
    EXPECT_EQ(nir_def_bits_used(nir_get_scalar(load1, 0)), BITFIELD_BIT(0));
    EXPECT_EQ(nir_def_bits_used(nir_get_scalar(load2, 0)), BITFIELD_BIT(3));
    EXPECT_EQ(nir_def_bits_used(nir_get_scalar(load3, 0)), BITFIELD_BIT(3));
+}
+
+TEST_F(frag_coord_fp_class_test, frag_coord_xy)
+{
+   nir_def *xy = nir_load_frag_coord_xy(b);
+
+   EXPECT_EQ(fp_class(xy) & (FP_CLASS_ANY_NEG | FP_CLASS_NEG_ZERO), 0);
+   EXPECT_EQ(fp_class(xy) & (FP_CLASS_ANY_INF | FP_CLASS_NAN), 0);
+}
+
+TEST_F(frag_coord_fp_class_test, pos_input_xy)
+{
+   nir_def *xy = load_input(VARYING_SLOT_POS, 0, 2);
+   nir_def *y = load_input(VARYING_SLOT_POS, 1, 1);
+
+   EXPECT_EQ(fp_class(xy) & (FP_CLASS_ANY_NEG | FP_CLASS_NEG_ZERO), 0);
+   EXPECT_EQ(fp_class(y) & (FP_CLASS_ANY_NEG | FP_CLASS_NEG_ZERO), 0);
+}
+
+TEST_F(frag_coord_fp_class_test, pos_interpolated_input_xy)
+{
+   nir_def *bary = nir_load_barycentric_pixel(b, 32);
+   nir_intrinsic_set_interp_mode(nir_def_as_intrinsic(bary),
+                                 INTERP_MODE_NOPERSPECTIVE);
+
+   nir_def *xy =
+      nir_load_interpolated_input(b, 2, 32, bary, nir_imm_int(b, 0));
+   set_input(xy, VARYING_SLOT_POS, 0);
+
+   EXPECT_EQ(fp_class(xy) & (FP_CLASS_ANY_NEG | FP_CLASS_NEG_ZERO), 0);
+}
+
+TEST_F(frag_coord_fp_class_test, pos_input_z_unknown)
+{
+   /* z can be negative with an unrestricted depth range. */
+   EXPECT_EQ(fp_class(load_input(VARYING_SLOT_POS, 2, 1)), FP_CLASS_UNKNOWN);
+   EXPECT_EQ(fp_class(load_input(VARYING_SLOT_POS, 0, 3)), FP_CLASS_UNKNOWN);
+}
+
+TEST_F(frag_coord_fp_class_test, other_input_unknown)
+{
+   EXPECT_EQ(fp_class(load_input(VARYING_SLOT_VAR0, 0, 2)), FP_CLASS_UNKNOWN);
 }

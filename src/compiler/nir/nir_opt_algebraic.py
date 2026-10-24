@@ -1294,6 +1294,17 @@ for s in [16, 32, 64]:
     if s == 32:
         optimizations.extend([(('bcsel', a, ('b2f(is_used_once)', 'b@{}'.format(s)), ('b2f', 'c@{}'.format(s))), ('b2f', ('bcsel', a, b, c)))])
 
+    if s != 16:
+        optimizations.extend([
+           # Texel fetches of a neighbour, texelFetch(t, ivec2(p) + ivec2(1, 0), 0),
+           # on hardware that takes float coordinates.  The largest 32-bit and
+           # 64-bit floats below 2^(s-1) are 128 and 1024 below it, so adding a
+           # b below 32 can't overflow where the f2i fits, and both sides round
+           # the same sum once.  float16 is spaced only 16 apart there.
+           (('~i2f{}'.format(s), ('iadd', ('f2i{}'.format(s), 'a@{}'.format(s)), '#b(is_ult_32)')),
+            ('fadd', ('ftrunc', a), ('i2f{}'.format(s), b))),
+        ])
+
     for B in [32, 64]:
         if s < B:
             optimizations.extend([

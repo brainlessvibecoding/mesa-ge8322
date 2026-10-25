@@ -28,7 +28,7 @@
  * origin and pixel-center vs. shader.  If transformation is required, a
  * gl_FbWposYTransform uniform is inserted (with the specified state-slots)
  * and additional instructions are inserted to transform gl_FragCoord (and
- * ddy src arg).
+ * the result of ddy).
  */
 
 typedef struct {
@@ -206,20 +206,47 @@ lower_fragcoord(lower_wpos_ytransform_state *state, nir_intrinsic_instr *intr)
    return emit_wpos_adjustment(state, intr, invert, adjX, adjY);
 }
 
-/* turns 'ddy(p)' into 'ddy(fmul(p, transform.x))' */
+static bool
+is_fabs_use(nir_src *use)
+{
+   if (nir_src_is_if(use))
+      return false;
+
+   nir_instr *instr = nir_src_use_instr(use);
+   return instr->type == nir_instr_type_alu &&
+          nir_instr_as_alu(instr)->op == nir_op_fabs;
+}
+
+/* turns 'ddy(p)' into 'fmul(ddy(p), transform.x)'
+ *
+ * transform.x is 1 or -1, so this gives ddy(fmul(p, transform.x)) up to the
+ * sign of a zero derivative, and fabs(ddy(p)), as in fwidth, needs no flip.
+ */
 static bool
 lower_ddy(lower_wpos_ytransform_state *state, nir_intrinsic_instr *ddy)
 {
+   bool needs_flip = false;
+   nir_foreach_use_including_if(use, &ddy->def)
+      needs_flip |= !is_fabs_use(use);
+
+   if (!needs_flip)
+      return false;
+
    nir_builder *b = &state->b;
    nir_def *wpostrans = get_transform(state);
 
-   b->cursor = nir_before_instr(&ddy->instr);
+   b->cursor = nir_after_instr(&ddy->instr);
 
-   nir_def *p = ddy->src[0].ssa;
-   nir_def *trans = nir_f2fN(b, nir_channel(b, wpostrans, 0), p->bit_size);
-   nir_def *pt = nir_fmul(b, p, trans);
+   nir_def *trans =
+      nir_f2fN(b, nir_channel(b, wpostrans, 0), ddy->def.bit_size);
+   nir_def *flipped = nir_fmul(b, &ddy->def, trans);
 
-   nir_src_rewrite(&ddy->src[0], pt);
+   nir_foreach_use_including_if_safe(use, &ddy->def) {
+      if (!is_fabs_use(use) &&
+          (nir_src_is_if(use) ||
+           nir_src_use_instr(use) != nir_def_instr(flipped)))
+         nir_src_rewrite(use, flipped);
+   }
 
    return true;
 }

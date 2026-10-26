@@ -595,8 +595,21 @@ zink_create_rasterizer_state(struct pipe_context *pctx,
    if (rs_state->fill_back != rs_state->fill_front)
       debug_printf("BUG: vulkan doesn't support different front and back fill modes\n");
 
+   /* Without polygonModePointSize, the points of polygons are 1.0 wide, so
+    * only points of another size need a geometry shader.
+    */
    if (rs_state->fill_front == PIPE_POLYGON_MODE_POINT &&
-       !screen->info.maint5_props.polygonModePointSize) {
+       !screen->info.maint5_props.polygonModePointSize &&
+       (rs_state->point_size_per_vertex || rs_state->point_size != 1.0f)) {
+      if (screen->info.feats.features.geometryShader) {
+         state->lower_gl_point = true;
+      } else {
+         static bool warned = false;
+         warn_missing_feature(warned, "polygonModePointSize");
+      }
+   }
+
+   if (state->lower_gl_point) {
       state->hw_state.polygon_mode = VK_POLYGON_MODE_FILL;
       state->cull_mode = VK_CULL_MODE_NONE;
    } else {
@@ -745,8 +758,7 @@ zink_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
       if (fabs(ctx->rast_state->base.line_width - line_width) > FLT_EPSILON)
          zink_mark_atom_dirty(ctx, ZINK_ATOM_LINE_WIDTH);
 
-      bool lower_gl_point = !screen->info.maint5_props.polygonModePointSize;
-      lower_gl_point &= ctx->rast_state->base.fill_front == PIPE_POLYGON_MODE_POINT;
+      bool lower_gl_point = ctx->rast_state->lower_gl_point;
       if (zink_get_gs_key(ctx)->lower_gl_point != lower_gl_point)
          zink_set_gs_key(ctx)->lower_gl_point = lower_gl_point;
 

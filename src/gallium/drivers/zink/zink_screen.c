@@ -1012,6 +1012,11 @@ zink_init_screen_caps(struct zink_screen *screen)
    caps->glsl_feature_level_compatibility =
    caps->glsl_feature_level = 460;
    caps->fs_sample_variables = true;
+   /* Without ARB_compute_shader (fewer than 1024 invocations per work group)
+    * there is no ARB_ES3_1_compatibility, and only this level gives the
+    * extensions of ES 3.2 that depend on it.
+    */
+   caps->essl_feature_level = 320;
 
    caps->compute = true;
 

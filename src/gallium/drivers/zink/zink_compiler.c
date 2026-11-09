@@ -6122,6 +6122,30 @@ gfx_shader_prune(struct zink_screen *screen, struct zink_shader *shader)
             util_queue_fence_wait(&pc_entry->fence);
          }
       }
+
+      /* Nothing can find the program any more, so the other shaders must
+       * not keep it alive until they are freed too.
+       */
+      for (int i = 0; i < MESA_SHADER_MESH_STAGES; ++i) {
+         struct zink_shader *other = prog->shaders[i];
+
+         if (!other || other == shader)
+            continue;
+
+         simple_mtx_lock(&other->lock);
+         struct set_entry *other_entry = _mesa_set_search(other->programs, prog);
+         if (other_entry)
+            _mesa_set_remove(other->programs, other_entry);
+         simple_mtx_unlock(&other->lock);
+
+         if (other_entry) {
+            struct zink_gfx_program *ref = prog;
+
+            prog->shaders[i] = NULL;
+            prog->stages_remaining &= ~BITFIELD_BIT(i);
+            zink_gfx_program_reference(screen, &ref, NULL);
+         }
+      }
    }
    if (stage == MESA_SHADER_FRAGMENT || !shader->non_fs.is_generated) {
       prog->shaders[stage] = NULL;

@@ -3455,7 +3455,7 @@ zink_image_map(struct pipe_context *pctx,
       ptr = map_resource(screen, staging_res);
       if (ptr && (usage & PIPE_MAP_READ) && !staging_res->obj->coherent) {
          VkMappedMemoryRange range = zink_resource_init_mem_range(screen, staging_res->obj, staging_res->obj->offset,
-                                                                  staging_res->obj->size);
+                                                                  staging_res->base.b.width0);
          if (VKSCR(InvalidateMappedMemoryRanges)(screen->dev, 1, &range) != VK_SUCCESS)
             mesa_loge("ZINK: vkInvalidateMappedMemoryRanges failed");
       }
@@ -3644,7 +3644,7 @@ zink_transfer_flush_region(struct pipe_context *pctx,
          assert(m->obj == res->obj || src_offset + size <= m->obj->size);
       }
       if (!m->obj->coherent && (!m->base.b.clientptr_heap || p_atomic_read(&trans->clientptr_maps) || trans->short_lived)) {
-         VkMappedMemoryRange range = zink_resource_init_mem_range(screen, m->obj, m->obj->offset, m->obj->size);
+         VkMappedMemoryRange range = zink_resource_init_mem_range(screen, m->obj, m->obj->offset, m->obj->bo->base.size);
          if (VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &range) != VK_SUCCESS) {
             mesa_loge("ZINK: vkFlushMappedMemoryRanges failed");
          }

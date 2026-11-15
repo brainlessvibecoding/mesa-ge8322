@@ -300,6 +300,14 @@ vk_spirv_to_nir(struct vk_device *device,
     */
    NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
    NIR_PASS(_, nir, nir_lower_returns);
+
+   /* Specialization constants are constants by now: the branches they
+    * leave out are removed from every function before it is inlined, rather
+    * than from each copy of it after.
+    */
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_dead_cf);
+
    NIR_PASS(_, nir, nir_inline_functions);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_constant_folding);

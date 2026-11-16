@@ -3037,10 +3037,8 @@ ALWAYS_INLINE static void
 align_offset_size(const VkDeviceSize alignment, VkDeviceSize *offset, VkDeviceSize *size, VkDeviceSize obj_size)
 {
    VkDeviceSize align = *offset % alignment;
-   if (alignment - 1 > *offset)
-      *offset = 0;
-   else
-      *offset -= align, *size += align;
+   *offset -= align;
+   *size += align;
    align = alignment - (*size % alignment);
    if (*offset + *size + align > obj_size)
       *size = obj_size - *offset;

@@ -1412,11 +1412,13 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
       if (!(vk_domain_from_heap(heap) & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
           !(heap == ZINK_HEAP_DEVICE_LOCAL_VISIBLE && screen->vis_vram_coherent))
          heap = zink_heap_from_domain_flags(alloc_info->flags & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, alloc_info->aflags);
-   } else if (heap == ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED &&
+   } else if (!(templ->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
+              heap == ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED &&
               !zink_heap_is_cached(screen, ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED) &&
               zink_heap_is_cached(screen, ZINK_HEAP_HOST_VISIBLE_CACHED)) {
       /* Where host-cached memory is not coherent, staging buffers read back
-       * through it all the same: their maps flush and invalidate.
+       * through it all the same: their maps flush and invalidate. A
+       * persistent map is invalidated only when it is made.
        */
       heap = ZINK_HEAP_HOST_VISIBLE_CACHED;
    }

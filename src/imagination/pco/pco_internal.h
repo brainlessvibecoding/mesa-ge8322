@@ -70,7 +70,12 @@ enum pco_debug {
    PCO_DEBUG_RA_FORCE_SPILL = BITFIELD64_BIT(6),
    PCO_DEBUG_RA_SKIP_OPT = BITFIELD64_BIT(7),
    PCO_DEBUG_NO_DMA_CACHE = BITFIELD64_BIT(8),
-   PCO_DEBUG_PREAMBLE = BITFIELD64_BIT(9),
+   PCO_DEBUG_NO_PREAMBLE = BITFIELD64_BIT(9),
+   PCO_DEBUG_EAGER_WDF = BITFIELD64_BIT(10),
+   PCO_DEBUG_NO_NIR_SCHED = BITFIELD64_BIT(11),
+   PCO_DEBUG_FBC_BORDER = BITFIELD64_BIT(12),
+   PCO_DEBUG_NO_BRANCH_SELECTS = BITFIELD64_BIT(13),
+   PCO_DEBUG_PREAMBLE = BITFIELD64_BIT(14),
 };
 
 extern uint64_t pco_debug;
@@ -81,8 +86,9 @@ enum pco_debug_print {
    PCO_DEBUG_PRINT_VS = BITFIELD64_BIT(0),
    PCO_DEBUG_PRINT_FS = BITFIELD64_BIT(1),
    PCO_DEBUG_PRINT_CS = BITFIELD64_BIT(2),
+   PCO_DEBUG_PRINT_GS = BITFIELD64_BIT(10),
    PCO_DEBUG_PRINT_ALL = PCO_DEBUG_PRINT_VS | PCO_DEBUG_PRINT_FS |
-                         PCO_DEBUG_PRINT_CS,
+                         PCO_DEBUG_PRINT_CS | PCO_DEBUG_PRINT_GS,
    PCO_DEBUG_PRINT_INTERNAL = BITFIELD64_BIT(3),
    PCO_DEBUG_PRINT_PASSES = BITFIELD64_BIT(4),
    PCO_DEBUG_PRINT_NIR = BITFIELD64_BIT(5),
@@ -1705,6 +1711,8 @@ static inline bool pco_should_print_nir(nir_shader *nir)
       return false;
    else if (nir->info.stage == MESA_SHADER_COMPUTE && !PCO_DEBUG_PRINT(CS))
       return false;
+   else if (nir->info.stage == MESA_SHADER_GEOMETRY && !PCO_DEBUG_PRINT(GS))
+      return false;
 
    return true;
 }
@@ -1719,6 +1727,8 @@ static inline bool pco_should_print_shader(pco_shader *shader)
    else if (shader->stage == MESA_SHADER_FRAGMENT && !PCO_DEBUG_PRINT(FS))
       return false;
    else if (shader->stage == MESA_SHADER_COMPUTE && !PCO_DEBUG_PRINT(CS))
+      return false;
+   else if (shader->stage == MESA_SHADER_GEOMETRY && !PCO_DEBUG_PRINT(GS))
       return false;
 
    return true;
@@ -1738,6 +1748,8 @@ static inline bool pco_should_print_shader_pass(pco_shader *shader)
       return false;
    else if (shader->stage == MESA_SHADER_COMPUTE && !PCO_DEBUG_PRINT(CS))
       return false;
+   else if (shader->stage == MESA_SHADER_GEOMETRY && !PCO_DEBUG_PRINT(GS))
+      return false;
 
    return true;
 }
@@ -1756,6 +1768,8 @@ static inline bool pco_should_print_binary(pco_shader *shader)
       return false;
    else if (shader->stage == MESA_SHADER_COMPUTE && !PCO_DEBUG_PRINT(CS))
       return false;
+   else if (shader->stage == MESA_SHADER_GEOMETRY && !PCO_DEBUG_PRINT(GS))
+      return false;
 
    return true;
 }
@@ -1773,6 +1787,8 @@ static inline bool pco_should_print_stats(pco_shader *shader)
    else if (shader->stage == MESA_SHADER_FRAGMENT && !PCO_DEBUG_PRINT(FS))
       return false;
    else if (shader->stage == MESA_SHADER_COMPUTE && !PCO_DEBUG_PRINT(CS))
+      return false;
+   else if (shader->stage == MESA_SHADER_GEOMETRY && !PCO_DEBUG_PRINT(GS))
       return false;
 
    return true;
@@ -1803,6 +1819,7 @@ static_assert(sizeof(pco_smp_flags) == sizeof(uint16_t),
 
 /* PCO IR passes. */
 bool pco_const_imms(pco_shader *shader);
+bool pco_const_reg_holds(uint32_t imm);
 bool pco_bool(pco_shader *shader);
 bool pco_cf(pco_shader *shader);
 bool pco_dce(pco_shader *shader);
@@ -1828,24 +1845,45 @@ bool pco_nir_lower_fs_intrinsics(nir_shader *shader);
 bool pco_nir_lower_vs_intrinsics(nir_shader *shader);
 bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_interpolation(nir_shader *shader, pco_fs_data *fs);
+bool pco_nir_lower_small_bits(nir_shader *shader);
+bool pco_nir_widen_16bit_io(nir_shader *shader);
 bool pco_nir_lower_io(nir_shader *shader, pco_data *data);
-bool pco_nir_lower_preamble_to_scalar(nir_shader *shader);
-bool pco_nir_lower_sample_mask_out(nir_shader *shader);
+bool pco_nir_lower_sample_mask_out(nir_shader *shader, pco_fs_data *fs);
+bool pco_nir_lower_robust_image_loads2(nir_shader *shader, pco_data *data);
+bool pco_nir_lower_robust_txf2(nir_shader *shader, pco_data *data);
+bool pco_nir_lower_robust_txf(nir_shader *shader);
 bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots);
+bool pco_nir_lower_global_64(nir_shader *shader);
 bool pco_nir_lower_subgroups(nir_shader *shader);
 bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);
 bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);
 bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data);
+bool pco_nir_opt_vector_extracts(nir_shader *shader);
+bool pco_nir_branch_selects(nir_shader *shader);
 bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs);
 bool pco_nir_point_size(nir_shader *shader);
+bool pco_nir_point_size_gs(nir_shader *shader);
+bool pco_nir_lower_gs_emit(nir_shader *shader, pco_gs_data *gs_data);
+void pco_nir_gs_divergent_emits(nir_shader *shader, pco_gs_data *gs_data);
 bool pco_nir_point_size_xfb(nir_shader *shader);
 bool pco_nir_prop_access(nir_shader *shader);
 bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
 bool pco_opt(pco_shader *shader);
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);
+bool pco_schedule_waits(pco_shader *shader);
 bool pco_shrink_vecs(pco_shader *shader);
+
+/**
+ * The register ranges that the wait for a DRC tracks for the destinations and
+ * for the sources of what is in flight on it.
+ */
+#define PCO_DRC_WAIT_RANGES 32
+
+bool pco_instr_wait_deferrable(const pco_instr *instr);
+bool pco_instr_waits_for_drcs(const pco_instr *instr);
+bool pco_op_is_alu_only(enum pco_op op);
 
 typedef enum {
    pco_nir_lower_null_descriptor_ubo = (1 << 0),

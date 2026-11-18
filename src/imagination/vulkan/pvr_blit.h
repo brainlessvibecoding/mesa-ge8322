@@ -72,10 +72,17 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *cmd_buffer,
                                        VkFormat src_format,
                                        VkFormat dst_format);
 
+VkResult pvr_init_fbc_image(struct pvr_cmd_buffer *cmd_buffer,
+                            const struct pvr_image *image);
+
 /* TODO: Rename this? */
 void pvr_clear_attachments_render_init(struct pvr_cmd_buffer *cmd_buffer,
                                        const VkClearAttachment *attachment,
                                        const VkClearRect *rect);
+
+void pvr_clear_attachments_subpass_init(struct pvr_cmd_buffer *cmd_buffer,
+                                        const VkClearAttachment *attachment,
+                                        const VkClearRect *rect);
 
 void pvr_clear_depth_stencil_image(struct pvr_cmd_buffer *cmd_buffer,
                                    const struct pvr_image *image,

@@ -126,10 +126,9 @@ void pvr_arch_rt_mtile_info_init(const struct pvr_device_info *dev_info,
 
    rogue_get_num_macrotiles_xy(dev_info, &info->mtiles_x, &info->mtiles_y);
 
-   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format)) {
-      assert(PVR_GET_FEATURE_VALUE(dev_info,
-                                   simple_parameter_format_version,
-                                   0) == 2);
+   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
+       PVR_GET_FEATURE_VALUE(dev_info, simple_parameter_format_version, 0) ==
+          2) {
       /* Set up 16 macrotiles with a multiple of 2x2 tiles per macrotile,
        * which is aligned to a tile group.
        */
@@ -141,6 +140,21 @@ void pvr_arch_rt_mtile_info_init(const struct pvr_device_info *dev_info,
       info->mtile_y3 = 0;
       info->x_tile_max = ALIGN_POT(info->num_tiles_x, 2) - 1;
       info->y_tile_max = ALIGN_POT(info->num_tiles_y, 2) - 1;
+   } else if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format)) {
+      assert(PVR_GET_FEATURE_VALUE(dev_info,
+                                   simple_parameter_format_version,
+                                   0) == 1);
+      /* Version 1 has a single macrotile (see rogue_get_num_macrotiles_xy()),
+       * which covers the whole render target, and a region header per tile.
+       */
+      info->mtile_x1 = info->num_tiles_x;
+      info->mtile_y1 = info->num_tiles_y;
+      info->mtile_x2 = 0;
+      info->mtile_y2 = 0;
+      info->mtile_x3 = 0;
+      info->mtile_y3 = 0;
+      info->x_tile_max = info->num_tiles_x - 1;
+      info->y_tile_max = info->num_tiles_y - 1;
    } else {
       /* Set up 16 macrotiles with a multiple of 4x4 tiles per macrotile. */
       info->mtile_x1 = ALIGN_POT(DIV_ROUND_UP(info->num_tiles_x, 4), 4);
@@ -641,6 +655,7 @@ VkResult pvr_arch_render_target_dataset_create(
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    rt_dataset->device = device;
+   simple_mtx_init(&rt_dataset->submit_mtx, mtx_plain);
    rt_dataset->width = width;
    rt_dataset->height = height;
    rt_dataset->samples = samples;
@@ -711,6 +726,7 @@ err_pvr_free_list_destroy:
    pvr_free_list_destroy(rt_dataset->local_free_list);
 
 err_vk_free_rt_dataset:
+   simple_mtx_destroy(&rt_dataset->submit_mtx);
    vk_free(&device->vk.alloc, rt_dataset);
 
    return result;
@@ -750,7 +766,7 @@ static void pvr_geom_state_stream_init(struct pvr_render_ctx *ctx,
 
    pvr_csb_pack (stream_ptr, CR_TE_PSG, value) {
       struct pvr_rt_dataset *rt_dataset =
-         job->view_state.rt_datasets[job->view_state.view_index];
+         pvr_render_job_rt_dataset(job);
       value.completeonterminate = job->geometry_terminate;
 
       value.region_stride = rt_dataset->rgn_headers_stride /
@@ -830,9 +846,10 @@ pvr_geom_state_flags_init(const struct pvr_render_job *const job,
 {
    *flags = (struct pvr_winsys_geometry_state_flags){
       .is_first_geometry =
-         !job->view_state.rt_datasets[job->view_state.view_index]->need_frag,
+         !pvr_render_job_rt_dataset(job)->need_frag,
       .is_last_geometry = job->geometry_terminate,
       .use_single_core = job->frag_uses_atomic_ops,
+      .texture_reads = job->geom_texture_reads,
    };
 }
 
@@ -908,7 +925,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
       &pdevice->dev_runtime_info;
    const struct pvr_device_info *dev_info = &pdevice->dev_info;
    const struct pvr_rt_dataset *rt_dataset =
-      job->view_state.rt_datasets[job->view_state.view_index];
+      pvr_render_job_rt_dataset(job);
    const enum ROGUE_CR_ISP_AA_MODE_TYPE isp_aa_mode =
       pvr_cr_isp_aa_mode_type(job->samples);
    struct pvr_rt_mtile_info tiling_info = { 0 };
@@ -955,6 +972,14 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
    stream_ptr += pvr_cmd_length(CR_ISP_OCLQRY_BASE);
 
    pvr_csb_pack ((uint64_t *)stream_ptr, CR_ISP_ZLSCTL, value) {
+      /* Only multiview renders have views that leave a load out; the view
+       * index of a layered render is its layer, which may be past 31.
+       */
+      uint32_t view_bit = 0;
+
+      if (job->ds.noload_view_mask.d || job->ds.noload_view_mask.s)
+         view_bit = BITFIELD_BIT(job->view_state.view_index);
+
       if (job->has_depth_attachment || job->has_stencil_attachment) {
          uint32_t alignment_x;
          uint32_t alignment_y;
@@ -962,8 +987,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
          if (job->ds.has_alignment_transfers) {
             rogue_get_zls_tile_size_xy(dev_info, &alignment_x, &alignment_y);
          } else {
-            alignment_x = ROGUE_IPF_TILE_SIZE_PIXELS;
-            alignment_y = ROGUE_IPF_TILE_SIZE_PIXELS;
+            rogue_get_region_size_xy(dev_info, &alignment_x, &alignment_y);
          }
 
          rogue_get_isp_num_tiles_xy(
@@ -990,12 +1014,14 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
       }
 
       if (job->has_depth_attachment) {
-         value.zloaden = job->ds.load.d;
+         value.zloaden = job->ds.load.d &&
+                         !(job->ds.noload_view_mask.d & view_bit);
          value.zstoreen = job->ds.store.d;
       }
 
       if (job->has_stencil_attachment) {
-         value.sloaden = job->ds.load.s;
+         value.sloaden = job->ds.load.s &&
+                         !(job->ds.noload_view_mask.s & view_bit);
          value.sstoreen = job->ds.store.s;
       }
 
@@ -1042,11 +1068,20 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
    assert((uint8_t *)stream_ptr - (uint8_t *)state->fw_stream ==
           pvr_frag_km_stream_pbe_reg_words_offset(dev_info));
 
-   STATIC_ASSERT(ARRAY_SIZE(job->pbe_reg_words) == PVR_MAX_COLOR_ATTACHMENTS);
-   STATIC_ASSERT(ARRAY_SIZE(job->pbe_reg_words[0]) ==
+   if (job->view_state.force_pds_pixel_event_data_offset_zero)
+      view_index = 0;
+   else
+      view_index = job->view_state.view_index;
+
+   STATIC_ASSERT(ARRAY_SIZE(job->view_state.view[0].pbe_reg_words) ==
+                 PVR_MAX_COLOR_ATTACHMENTS);
+   STATIC_ASSERT(ARRAY_SIZE(job->view_state.view[0].pbe_reg_words[0]) ==
                  ROGUE_NUM_PBESTATE_REG_WORDS);
-   STATIC_ASSERT(sizeof(job->pbe_reg_words[0][0]) == sizeof(uint64_t));
-   memcpy(stream_ptr, job->pbe_reg_words, sizeof(job->pbe_reg_words));
+   STATIC_ASSERT(sizeof(job->view_state.view[0].pbe_reg_words[0][0]) ==
+                 sizeof(uint64_t));
+   memcpy(stream_ptr,
+          job->view_state.view[view_index].pbe_reg_words,
+          sizeof(job->view_state.view[view_index].pbe_reg_words));
    stream_ptr +=
       PVR_MAX_COLOR_ATTACHMENTS * ROGUE_NUM_PBESTATE_REG_WORDS * DWORDS_PER_U64;
 
@@ -1096,12 +1131,19 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
 
    pvr_csb_pack (stream_ptr, CR_ISP_BGOBJDEPTH, value) {
       const float depth_clear = job->ds_clear_value.depth;
+      enum ROGUE_CR_ZLS_FORMAT_TYPE bgobj_format = zload_format;
+
+      /* Cores with version 1 of the simple internal parameter format take the
+       * background depth as F32 whatever the format of the depth attachment.
+       */
+      if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v1))
+         bgobj_format = ROGUE_CR_ZLS_FORMAT_TYPE_F32Z;
 
       /* This is valid even when we don't have a depth attachment because:
        *  - zload_format is set to a sensible default above, and
        *  - job->depth_clear_value is set to a sensible default in that case.
        */
-      switch (zload_format) {
+      switch (bgobj_format) {
       case ROGUE_CR_ZLS_FORMAT_TYPE_F32Z:
       case ROGUE_CR_ZLS_FORMAT_TYPE_F64Z:
          value.value = fui(depth_clear);
@@ -1144,9 +1186,9 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
       value.sample_pos = true;
       value.process_empty_tiles = job->process_empty_tiles;
 
-      /* For integer depth formats we'll convert the specified floating point
-       * depth bias values and specify them as integers. In this mode a depth
-       * bias factor of 1.0 equates to 1 ULP of increase to the depth value.
+      /* For integer depth formats the depth bias takes the integer equation,
+       * in which the constant factor is added to the depth as it is
+       * (pvr_calculate_final_depth_bias_contant_factor() scales it).
        */
       value.dbias_is_int = PVR_HAS_ENHANCEMENT(dev_info, 42307) &&
                            pvr_zls_format_type_is_int(job->ds.zls_format);
@@ -1190,7 +1232,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
                       ROGUE_CR_EVENT_PIXEL_PDS_INFO_CONST_SIZE_UNIT_SIZE);
       value.temp_stride = 0;
       value.usc_sr_size =
-         DIV_ROUND_UP(PVR_STATE_PBE_DWORDS,
+         DIV_ROUND_UP(PVR_MAX_COLOR_ATTACHMENTS * PVR_STATE_PBE_DWORDS,
                       ROGUE_CR_EVENT_PIXEL_PDS_INFO_USC_SR_SIZE_UNIT_SIZE);
    }
    stream_ptr += pvr_cmd_length(CR_EVENT_PIXEL_PDS_INFO);
@@ -1334,6 +1376,7 @@ pvr_frag_state_flags_init(const struct pvr_render_job *const job,
       .get_vis_results = job->get_vis_results,
       .has_spm_scratch_buffer = job->requires_spm_scratch_buffer,
       .disable_pixel_merging = job->disable_pixel_merging,
+      .fbdc_invalidate = job->fbdc_invalidate,
    };
 }
 
@@ -1376,14 +1419,6 @@ static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
       pvr_frag_km_stream_pbe_reg_words_offset(dev_info);
    const uint32_t eot_data_addr_byte_offset =
       pvr_frag_km_stream_pds_eot_data_addr_offset(dev_info);
-   const uint32_t view_index =
-      job->view_state.force_pds_pixel_event_data_offset_zero
-         ? 0
-         : job->view_state.view_index;
-   const uint32_t pr_pds_pixel_event_data_offset =
-      job->view_state.use_pds_pixel_event_data_offset
-         ? job->view_state.view[view_index].pds_pixel_event_data_offset
-         : job->pr_pds_pixel_event_data_offset;
 
    /* Massive copy :( */
    *state = *frag;
@@ -1402,7 +1437,7 @@ static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
    pvr_csb_pack ((uint32_t *)&state->fw_stream[eot_data_addr_byte_offset],
                  CR_EVENT_PIXEL_PDS_DATA,
                  eot_pds_data) {
-      eot_pds_data.addr = PVR_DEV_ADDR(pr_pds_pixel_event_data_offset);
+      eot_pds_data.addr = PVR_DEV_ADDR(job->pr_pds_pixel_event_data_offset);
    }
 }
 
@@ -1416,9 +1451,9 @@ static void pvr_render_job_ws_submit_info_init(
    memset(submit_info, 0, sizeof(*submit_info));
 
    submit_info->rt_dataset =
-      job->view_state.rt_datasets[job->view_state.view_index]->ws_rt_dataset;
+      pvr_render_job_rt_dataset(job)->ws_rt_dataset;
    submit_info->rt_data_idx =
-      job->view_state.rt_datasets[job->view_state.view_index]->rt_data_idx;
+      pvr_render_job_rt_dataset(job)->rt_data_idx;
 
    submit_info->frame_num = ctx->device->global_queue_present_count;
    submit_info->job_num = ctx->device->global_cmd_buffer_submit_count;
@@ -1460,7 +1495,7 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                     struct vk_sync *signal_sync_frag)
 {
    struct pvr_rt_dataset *rt_dataset =
-      job->view_state.rt_datasets[job->view_state.view_index];
+      pvr_render_job_rt_dataset(job);
    struct pvr_winsys_render_submit_info submit_info;
    struct pvr_device *device = ctx->device;
    VkResult result;

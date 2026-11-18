@@ -53,6 +53,38 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    case nir_intrinsic_store_shared:
       break;
 
+   case nir_intrinsic_load_constant: {
+      nir_src *offset_src = &intr->src[0];
+      nir_def *offset =
+         nir_iadd_imm(b, offset_src->ssa, nir_intrinsic_base(intr));
+
+      if (b->shader->constant_data_size >
+          PCO_MAX_CONST_DATA_DWORDS * sizeof(uint32_t)) {
+         /* The shared registers hold the address of the data. */
+         nir_def *addr = nir_load_constant_base_ptr(b, 2, 32);
+         nir_def *repl = nir_load_global_2x32(
+            b,
+            intr->def.num_components,
+            intr->def.bit_size,
+            nir_uadd64_32(b,
+                          nir_channel(b, addr, 0),
+                          nir_channel(b, addr, 1),
+                          offset),
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER,
+            .align_mul = nir_intrinsic_align_mul(intr),
+            .align_offset = nir_intrinsic_align_offset(intr));
+
+         nir_def_replace(&intr->def, repl);
+         return true;
+      }
+
+      /* Byte offset into the constant data to DWORD offset. */
+      nir_src_rewrite(offset_src, nir_ushr_imm(b, offset, 2));
+      nir_intrinsic_set_base(intr, 0);
+
+      return true;
+   }
+
    case nir_intrinsic_load_ubo: {
       const pco_common_data *common = cb_data;
       unsigned desc_set;
@@ -224,6 +256,103 @@ bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots)
                                      lower_shared_io_to_global,
                                      nir_metadata_control_flow,
                                      &usc_slots);
+}
+
+/**
+ * \brief Lowers a global memory access with a 64-bit address to its 2x32
+ * form.
+ *
+ * \param[in] b NIR builder.
+ * \param[in] intr NIR intrinsic instruction.
+ * \param[in] cb_data User callback data.
+ * \return True if the instruction was lowered.
+ */
+static bool
+lower_global_64(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
+{
+   nir_def *repl;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+      if (nir_src_bit_size(intr->src[0]) != 64)
+         return false;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      repl = nir_load_global_2x32(b,
+                                  intr->def.num_components,
+                                  intr->def.bit_size,
+                                  nir_unpack_64_2x32(b, intr->src[0].ssa),
+                                  .access = nir_intrinsic_access(intr),
+                                  .align_mul = nir_intrinsic_align_mul(intr),
+                                  .align_offset =
+                                     nir_intrinsic_align_offset(intr));
+      break;
+
+   case nir_intrinsic_store_global:
+      if (nir_src_bit_size(intr->src[1]) != 64)
+         return false;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_store_global_2x32(b,
+                            intr->src[0].ssa,
+                            nir_unpack_64_2x32(b, intr->src[1].ssa),
+                            .write_mask = nir_intrinsic_write_mask(intr),
+                            .access = nir_intrinsic_access(intr),
+                            .align_mul = nir_intrinsic_align_mul(intr),
+                            .align_offset = nir_intrinsic_align_offset(intr));
+      nir_instr_remove(&intr->instr);
+      return true;
+
+   case nir_intrinsic_global_atomic:
+      if (nir_src_bit_size(intr->src[0]) != 64)
+         return false;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      repl = nir_global_atomic_2x32(b,
+                                    intr->def.bit_size,
+                                    nir_unpack_64_2x32(b, intr->src[0].ssa),
+                                    intr->src[1].ssa,
+                                    .atomic_op = nir_intrinsic_atomic_op(intr),
+                                    .access = nir_intrinsic_access(intr));
+      break;
+
+   case nir_intrinsic_global_atomic_swap:
+      if (nir_src_bit_size(intr->src[0]) != 64)
+         return false;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      repl =
+         nir_global_atomic_swap_2x32(b,
+                                     intr->def.bit_size,
+                                     nir_unpack_64_2x32(b, intr->src[0].ssa),
+                                     intr->src[1].ssa,
+                                     intr->src[2].ssa,
+                                     .atomic_op = nir_intrinsic_atomic_op(intr),
+                                     .access = nir_intrinsic_access(intr));
+      break;
+
+   default:
+      return false;
+   }
+
+   nir_def_replace(&intr->def, repl);
+   return true;
+}
+
+/**
+ * \brief Lowers global memory accesses with 64-bit addresses, as library code
+ * makes them, to their 2x32 forms.
+ *
+ * \param[in,out] shader NIR shader.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_lower_global_64(nir_shader *shader)
+{
+   return nir_shader_intrinsics_pass(shader,
+                                     lower_global_64,
+                                     nir_metadata_control_flow,
+                                     NULL);
 }
 
 /**

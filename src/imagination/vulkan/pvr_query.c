@@ -52,6 +52,7 @@ static uint32_t pvr_reports_per_query(const struct pvr_query_pool *pool)
 {
    switch (pool->query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
+   case VK_QUERY_TYPE_TIMESTAMP:
       return 1u;
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
@@ -66,7 +67,8 @@ static uint32_t pvr_reports_per_query(const struct pvr_query_pool *pool)
 }
 
 static VkResult pvr_occlusion_query_pool_setup(struct pvr_device *device,
-                                               struct pvr_query_pool *pool)
+                                               struct pvr_query_pool *pool,
+                                               bool zero)
 {
    const uint32_t core_count = device->pdevice->dev_runtime_info.core_count;
    uint64_t alloc_size;
@@ -86,8 +88,37 @@ static VkResult pvr_occlusion_query_pool_setup(struct pvr_device *device,
    return pvr_bo_suballoc(&device->suballoc_vis_test,
                           alloc_size,
                           ROGUE_OQUERY_ALIGN,
-                          false,
+                          zero,
                           &pool->result_buffer);
+}
+
+/* The firmware writes timestamps past the GPU caches, to a buffer the kernel
+ * maps for it: query_count 64-bit timestamps, then query_count 32-bit
+ * availability words.
+ */
+static VkResult pvr_timestamp_query_pool_setup(struct pvr_device *device,
+                                               struct pvr_query_pool *pool)
+{
+   const uint64_t size =
+      (uint64_t)pool->query_count * (sizeof(uint64_t) + sizeof(uint32_t));
+   VkResult result;
+
+   pool->result_elem_stride = sizeof(uint64_t);
+   pool->result_stride = pool->query_count * sizeof(uint64_t);
+
+   result = pvr_bo_alloc(device,
+                         device->heaps.general_heap,
+                         size,
+                         sizeof(uint64_t),
+                         PVR_BO_ALLOC_FLAG_CPU_MAPPED |
+                            PVR_BO_ALLOC_FLAG_GPU_UNCACHED,
+                         &pool->timestamp_bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   memset(pool->timestamp_bo->bo->map, 0, size);
+
+   return VK_SUCCESS;
 }
 
 static VkResult pvr_xfb_query_pool_setup(struct pvr_device *device,
@@ -116,12 +147,15 @@ static VkResult pvr_xfb_query_pool_setup(struct pvr_device *device,
 }
 
 static VkResult pvr_query_pool_setup(struct pvr_device *device,
-                                     struct pvr_query_pool *pool)
+                                     struct pvr_query_pool *pool,
+                                     bool zero)
 {
    /* Vulkan 1.0 supports only occlusion, timestamp, and pipeline statistics
     * query.
-    * We don't currently support timestamp queries.
-    * VkQueueFamilyProperties->timestampValidBits = 0.
+    * Timestamps are written by the firmware, where the kernel has timestamp
+    * jobs; without them VkQueueFamilyProperties->timestampValidBits = 0, and
+    * a timestamp query pool can still be created, reset and read back, its
+    * queries staying unavailable.
     * We don't currently support pipeline statistics queries.
     * VkPhysicalDeviceFeatures->pipelineStatisticsQuery = false.
     */
@@ -131,7 +165,10 @@ static VkResult pvr_query_pool_setup(struct pvr_device *device,
 
    switch (pool->query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
-      return pvr_occlusion_query_pool_setup(device, pool);
+      return pvr_occlusion_query_pool_setup(device, pool, zero);
+
+   case VK_QUERY_TYPE_TIMESTAMP:
+      return pvr_timestamp_query_pool_setup(device, pool);
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       return pvr_xfb_query_pool_setup(device, pool);
@@ -153,7 +190,8 @@ pvr_xfb_query_pool_cleanup(const struct pvr_query_pool *pool)
    pvr_bo_suballoc_free(pool->result_buffer);
 }
 
-static inline void pvr_query_pool_cleanup(const struct pvr_query_pool *pool)
+static inline void pvr_query_pool_cleanup(struct pvr_device *device,
+                                          const struct pvr_query_pool *pool)
 {
    if (!pool)
       return;
@@ -165,6 +203,10 @@ static inline void pvr_query_pool_cleanup(const struct pvr_query_pool *pool)
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       pvr_xfb_query_pool_cleanup(pool);
+      break;
+
+   case VK_QUERY_TYPE_TIMESTAMP:
+      pvr_bo_free(device, pool->timestamp_bo);
       break;
 
    default:
@@ -182,10 +224,10 @@ VkResult pvr_CreateQueryPool(VkDevice _device,
    uint32_t query_size;
    VkResult result;
 
-   pool = vk_object_alloc(&device->vk,
-                          pAllocator,
-                          sizeof(*pool),
-                          VK_OBJECT_TYPE_QUERY_POOL);
+   pool = vk_object_zalloc(&device->vk,
+                           pAllocator,
+                           sizeof(*pool),
+                           VK_OBJECT_TYPE_QUERY_POOL);
    if (!pool)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -193,14 +235,24 @@ VkResult pvr_CreateQueryPool(VkDevice _device,
    pool->query_type = pCreateInfo->queryType;
    query_size = pCreateInfo->queryCount * sizeof(uint32_t);
 
-   result = pvr_query_pool_setup(device, pool);
+   /* Queries of a pool created reset are unavailable, with their results
+    * zeroed.
+    */
+   const bool reset = pCreateInfo->flags & VK_QUERY_POOL_CREATE_RESET_BIT_KHR;
+
+   result = pvr_query_pool_setup(device, pool, reset);
    if (result != VK_SUCCESS)
       goto err_free_pool;
+
+   if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+      *pQueryPool = pvr_query_pool_to_handle(pool);
+      return VK_SUCCESS;
+   }
 
    result = pvr_bo_suballoc(&device->suballoc_general,
                             query_size,
                             sizeof(uint32_t),
-                            false,
+                            reset,
                             &pool->availability_buffer);
    if (result != VK_SUCCESS)
       goto err_query_pool_cleanup;
@@ -210,7 +262,7 @@ VkResult pvr_CreateQueryPool(VkDevice _device,
    return VK_SUCCESS;
 
 err_query_pool_cleanup:
-   pvr_query_pool_cleanup(pool);
+   pvr_query_pool_cleanup(device, pool);
 
 err_free_pool:
    vk_object_free(&device->vk, pAllocator, pool);
@@ -228,8 +280,9 @@ void pvr_DestroyQueryPool(VkDevice _device,
    if (!pool)
       return;
 
-   pvr_bo_suballoc_free(pool->availability_buffer);
-   pvr_query_pool_cleanup(pool);
+   if (pool->availability_buffer)
+      pvr_bo_suballoc_free(pool->availability_buffer);
+   pvr_query_pool_cleanup(device, pool);
 
    vk_object_free(&device->vk, pAllocator, pool);
 }
@@ -240,11 +293,21 @@ void pvr_DestroyQueryPool(VkDevice _device,
  * buffer region being accessed wasn't expect to have been written by the
  * device.
  */
+static inline volatile uint32_t *
+pvr_query_pool_availability_map(const struct pvr_query_pool *pool)
+{
+   if (pool->timestamp_bo) {
+      return (volatile uint32_t *)((uint8_t *)pool->timestamp_bo->bo->map +
+                                   pool->query_count * sizeof(uint64_t));
+   }
+
+   return pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+}
+
 static inline bool pvr_query_is_available(const struct pvr_query_pool *pool,
                                           uint32_t query_idx)
 {
-   volatile uint32_t *available =
-      pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+   volatile uint32_t *available = pvr_query_pool_availability_map(pool);
    return !!available[query_idx];
 }
 
@@ -334,6 +397,43 @@ pvr_xfb_query_pool_get_result(struct pvr_device *device,
    *result_out = result;
 }
 
+static VkResult pvr_get_timestamp_results(struct pvr_device *device,
+                                          const struct pvr_query_pool *pool,
+                                          uint32_t firstQuery,
+                                          uint32_t queryCount,
+                                          void *pData,
+                                          VkDeviceSize stride,
+                                          VkQueryResultFlags flags)
+{
+   volatile uint64_t *timestamps = pool->timestamp_bo->bo->map;
+   uint8_t *data = (uint8_t *)pData;
+   VkResult result = VK_SUCCESS;
+
+   for (uint32_t i = 0; i < queryCount; i++) {
+      bool is_available = pvr_query_is_available(pool, firstQuery + i);
+
+      if (flags & VK_QUERY_RESULT_WAIT_BIT && !is_available) {
+         result = pvr_wait_for_available(device, pool, firstQuery + i);
+         if (result != VK_SUCCESS)
+            return result;
+
+         is_available = true;
+      }
+
+      if (is_available || (flags & VK_QUERY_RESULT_PARTIAL_BIT))
+         pvr_write_query_to_buffer(data, flags, 0, timestamps[firstQuery + i]);
+      else
+         result = VK_NOT_READY;
+
+      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+         pvr_write_query_to_buffer(data, flags, 1, is_available);
+
+      data += stride;
+   }
+
+   return result;
+}
+
 VkResult pvr_GetQueryPoolResults(VkDevice _device,
                                  VkQueryPool queryPool,
                                  uint32_t firstQuery,
@@ -345,6 +445,10 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
 {
    VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
    VK_FROM_HANDLE(pvr_device, device, _device);
+
+   if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP)
+      return pvr_get_timestamp_results(device, pool, firstQuery, queryCount,
+                                       pData, stride, flags);
    VG(volatile uint32_t *available =
          pvr_bo_suballoc_get_map_addr(pool->availability_buffer));
    VG(volatile uint32_t *query_results =

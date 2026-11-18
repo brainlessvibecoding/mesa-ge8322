@@ -13,6 +13,7 @@
 #include "pvr_device.h"
 
 #include "vk_log.h"
+#include "vk_pipeline_cache.h"
 
 #include "hwdef/pvr_hw_utils.h"
 
@@ -22,14 +23,18 @@
 
 #include "pvr_border.h"
 #include "pvr_clear.h"
+#include "pvr_cmd_buffer.h"
+#include "pvr_csb.h"
 #include "pvr_entrypoints.h"
 #include "pvr_framebuffer.h"
 #include "pvr_free_list.h"
 #include "pvr_instance.h"
 #include "pvr_job_render.h"
 #include "pvr_macros.h"
+#include "pvr_mrt.h"
 #include "pvr_physical_device.h"
 #include "pvr_query.h"
+#include "pvr_tess.h"
 #include "pvr_queue.h"
 #include "pvr_robustness.h"
 #include "pvr_rt_dataset.h"
@@ -61,6 +66,7 @@
  * performance of internal driver allocations.
  */
 #define PVR_SUBALLOCATOR_GENERAL_SIZE (128 * 1024)
+#define PVR_SUBALLOCATOR_CSB_SIZE (128 * 1024)
 #define PVR_SUBALLOCATOR_PDS_SIZE (128 * 1024)
 #define PVR_SUBALLOCATOR_TRANSFER_SIZE (128 * 1024)
 #define PVR_SUBALLOCATOR_USC_SIZE (128 * 1024)
@@ -509,9 +515,9 @@ static void pvr_device_get_pixel_event_pds_program_data_size(
    const struct pvr_device_info *dev_info,
    uint32_t *const data_size_in_dwords_out)
 {
+   /* That of pvr_setup_static_pixel_event_program(). */
    struct pvr_pds_event_program program = {
-      /* No data to DMA, just a DOUTU needed. */
-      .num_emit_word_pairs = 0,
+      .num_emit_word_pairs = PVR_MAX_COLOR_ATTACHMENTS,
    };
 
    pvr_pds_set_sizes_pixel_event(&program, dev_info);
@@ -628,9 +634,14 @@ static VkResult pvr_init_null_pages(struct pvr_device *device)
    uint64_t page_size;
    VkResult result;
 
-   /* zero/null pages should be (at least) 4096 dwords. */
+   /* zero/null pages should be (at least) 4096 dwords. Null uniform buffer
+    * descriptors point at the zero page and are read without a check, so it
+    * covers the largest uniform buffer range too.
+    */
    os_get_page_size(&page_size);
-   uint64_t size = ALIGN_POT(4096 * sizeof(uint32_t), page_size);
+   uint64_t size = ALIGN_POT(MAX2(4096 * sizeof(uint32_t),
+                                  PVR_MAX_UNIFORM_BUFFER_RANGE),
+                             page_size);
 
    /* Create a zero page for reads. */
    /* TODO: make this read-only if we have a debug build so that we fault and
@@ -657,7 +668,61 @@ static VkResult pvr_init_null_pages(struct pvr_device *device)
    if (result != VK_SUCCESS)
       goto err_free_zero_buffer;
 
+   const struct pvr_texture_state_info tex_info = {
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .mem_layout = PVR_MEMLAYOUT_TWIDDLED,
+      .type = VK_IMAGE_VIEW_TYPE_2D,
+      .aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .tex_state_type = PVR_TEXTURE_STATE_SAMPLE,
+      .extent = { .width = 1, .height = 1, .depth = 1 },
+      .mip_levels = 1,
+      .sample_count = 1,
+      .swizzle = { PIPE_SWIZZLE_0,
+                   PIPE_SWIZZLE_0,
+                   PIPE_SWIZZLE_0,
+                   PIPE_SWIZZLE_0 },
+      .addr = device->null_state.zero_bo->vma->dev_addr,
+   };
+
+   result =
+      pvr_arch_pack_tex_state(device, &tex_info, &device->null_state.image);
+   if (result != VK_SUCCESS)
+      goto err_free_null_buffer;
+
+   device->null_state.image.meta[PCO_IMAGE_META_Z_SLICE] =
+      PCO_IMAGE_META_Z_SLICE_NULL;
+
+   /* Size and level queries of null descriptors give zero. */
+   device->null_state.image.meta[PCO_IMAGE_META_SIZE_X] = 0;
+   device->null_state.image.meta[PCO_IMAGE_META_SIZE_Y] = 0;
+   device->null_state.image.meta[PCO_IMAGE_META_SIZE_Z] = 0;
+   device->null_state.image.meta[PCO_IMAGE_META_LEVELS] = 0;
+
+   pvr_csb_pack (&device->null_state.sampler.words[0],
+                 TEXSTATE_SAMPLER_WORD0,
+                 sampler) {
+      sampler.dadjust = ROGUE_TEXSTATE_DADJUST_ZERO_UINT;
+      sampler.magfilter = ROGUE_TEXSTATE_FILTER_POINT;
+      sampler.minfilter = ROGUE_TEXSTATE_FILTER_POINT;
+      sampler.addrmode_u = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+      sampler.addrmode_v = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+      sampler.addrmode_w = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+   }
+
+   /* clang-format off */
+   pvr_csb_pack (&device->null_state.sampler.words[1],
+                 TEXSTATE_SAMPLER_WORD1,
+                 sampler_word1) {}
+   /* clang-format on */
+
+   memcpy(device->null_state.sampler.gather_words,
+          device->null_state.sampler.words,
+          sizeof(device->null_state.sampler.words));
+
    return VK_SUCCESS;
+
+err_free_null_buffer:
+   pvr_bo_free(device, device->null_state.null_bo);
 
 err_free_zero_buffer:
    pvr_bo_free(device, device->null_state.zero_bo);
@@ -669,6 +734,14 @@ static void pvr_finish_null_pages(struct pvr_device *device)
 {
    pvr_bo_free(device, device->null_state.null_bo);
    pvr_bo_free(device, device->null_state.zero_bo);
+}
+
+static VkResult pvr_device_get_timestamp(struct vk_device *vk_device,
+                                         uint64_t *timestamp)
+{
+   return vk_device_get_timestamp(NULL,
+                                  VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR,
+                                  timestamp);
 }
 
 static VkResult pvr_device_dummy_rt_init(struct pvr_device *device)
@@ -827,6 +900,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    result = pvr_winsys_create(pdevice->render_path,
                               pdevice->display_path, false,
                               pAllocator ? pAllocator : &instance->vk.alloc,
+                              VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
                               &ws);
    if (result != VK_SUCCESS)
       goto err_out;
@@ -866,6 +940,12 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    vk_device_set_drm_fd(&device->vk, ws->render_fd);
 
+   /* The firmware writes timestamps in nanoseconds of CLOCK_MONOTONIC. */
+   if (ws->features.supports_timestamps) {
+      device->vk.get_timestamp = pvr_device_get_timestamp;
+      device->vk.calibrate_time_domain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+   }
+
    if (ws->features.supports_threaded_submit) {
       /* Queue submission can be blocked if the kernel CCBs become full,
        * so enable threaded submit to not block the submitter.
@@ -883,6 +963,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                             device->heaps.general_heap,
                             device,
                             PVR_SUBALLOCATOR_GENERAL_SIZE);
+   pvr_bo_suballocator_init(&device->suballoc_csb,
+                            device->heaps.general_heap,
+                            device,
+                            PVR_SUBALLOCATOR_CSB_SIZE);
    pvr_bo_suballocator_init(&device->suballoc_pds,
                             device->heaps.pds_heap,
                             device,
@@ -942,6 +1026,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_pvr_free_compute_empty;
 
+   simple_mtx_init(&device->tess.mtx, mtx_plain);
+   simple_mtx_init(&device->tess.queue_mtx, mtx_plain);
+   simple_mtx_init(&device->imported_maps_mtx, mtx_plain);
+
    result = pvr_device_init_compute_idfwdf_state(device);
    if (result != VK_SUCCESS)
       goto err_pvr_destroy_compute_query_programs;
@@ -977,6 +1065,28 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_pvr_border_color_table_finish;
 
+   struct vk_pipeline_cache_create_info cache_info = {
+      .weak_ref = true,
+   };
+   device->vk.mem_cache =
+      vk_pipeline_cache_create(&device->vk, &cache_info, NULL);
+   if (!device->vk.mem_cache) {
+      result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_pvr_dummy_rt_finish;
+   }
+
+   result = pvr_arch_eot_cache_init(device);
+   if (result != VK_SUCCESS)
+      goto err_destroy_mem_cache;
+
+   result = pvr_render_state_cache_init(device);
+   if (result != VK_SUCCESS)
+      goto err_pvr_eot_cache_finish;
+
+   result = pvr_arch_load_op_cache_init(device);
+   if (result != VK_SUCCESS)
+      goto err_pvr_render_state_cache_finish;
+
    /* Initialize GPU tracing infrastructure */
    pvr_device_utrace_init(device);
 
@@ -991,13 +1101,21 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->global_cmd_buffer_submit_count = 0;
    device->global_queue_present_count = 0;
 
-   simple_mtx_init(&device->rs_mtx, mtx_plain);
-   list_inithead(&device->render_states);
-
    *pDevice = pvr_device_to_handle(device);
 
    return VK_SUCCESS;
 
+err_pvr_render_state_cache_finish:
+   pvr_render_state_cache_finish(device);
+
+err_pvr_eot_cache_finish:
+   pvr_arch_eot_cache_finish(device);
+
+err_destroy_mem_cache:
+   vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
+
+err_pvr_dummy_rt_finish:
+   pvr_device_dummy_rt_finish(device);
 err_pvr_border_color_table_finish:
    pvr_arch_border_color_table_finish(device);
 
@@ -1048,6 +1166,7 @@ err_dec_device_count:
    pvr_bo_suballocator_fini(&device->suballoc_usc);
    pvr_bo_suballocator_fini(&device->suballoc_transfer);
    pvr_bo_suballocator_fini(&device->suballoc_pds);
+   pvr_bo_suballocator_fini(&device->suballoc_csb);
    pvr_bo_suballocator_fini(&device->suballoc_general);
 
    pvr_bo_store_destroy(device);
@@ -1074,19 +1193,10 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    /* Cleanup GPU tracing infrastructure */
    pvr_device_utrace_finish(device);
 
-   simple_mtx_lock(&device->rs_mtx);
-   list_for_each_entry_safe (struct pvr_render_state,
-                             rstate,
-                             &device->render_states,
-                             link) {
-      pvr_render_state_cleanup(device, pAllocator, rstate);
-      list_del(&rstate->link);
-
-      vk_free(&device->vk.alloc, rstate);
-   }
-   simple_mtx_unlock(&device->rs_mtx);
-   simple_mtx_destroy(&device->rs_mtx);
-
+   pvr_arch_load_op_cache_finish(device);
+   pvr_render_state_cache_finish(device);
+   pvr_arch_eot_cache_finish(device);
+   vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
    pvr_device_dummy_rt_finish(device);
    pvr_arch_border_color_table_finish(device);
    pvr_robustness_buffer_finish(device);
@@ -1096,6 +1206,11 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_arch_device_finish_spm_load_state(device);
    pvr_device_finish_graphics_static_clear_state(device);
    pvr_device_finish_compute_idfwdf_state(device);
+   pvr_arch_device_finish_tess(device);
+   assert(!device->imported_maps ||
+          !_mesa_hash_table_num_entries(device->imported_maps));
+   _mesa_hash_table_destroy(device->imported_maps, NULL);
+   simple_mtx_destroy(&device->imported_maps_mtx);
    pvr_arch_device_destroy_compute_query_programs(device);
    pvr_bo_suballoc_free(device->pds_compute_empty_program.pvr_bo);
    pvr_bo_suballoc_free(device->pds_compute_fence_program.pvr_bo);
@@ -1108,6 +1223,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_bo_suballocator_fini(&device->suballoc_usc);
    pvr_bo_suballocator_fini(&device->suballoc_transfer);
    pvr_bo_suballocator_fini(&device->suballoc_pds);
+   pvr_bo_suballocator_fini(&device->suballoc_csb);
    pvr_bo_suballocator_fini(&device->suballoc_general);
    pvr_bo_store_destroy(device);
    pvr_winsys_destroy(device->ws);

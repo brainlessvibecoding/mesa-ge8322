@@ -75,6 +75,10 @@ struct pvr_render_job {
       bool geometry_terminate : 1;
       bool frag_uses_atomic_ops : 1;
       bool disable_compute_overlap : 1;
+      /* The vertex shaders read through the TPU and the kernel orders such
+       * geometry jobs (pvr_winsys.features.supports_texture_reads).
+       */
+      bool geom_texture_reads : 1;
       bool enable_bg_tag : 1;
       bool process_empty_tiles : 1;
       bool get_vis_results : 1;
@@ -83,6 +87,10 @@ struct pvr_render_job {
       bool requires_spm_scratch_buffer : 1;
       bool disable_pixel_merging : 1;
       bool z_only_render : 1;
+      /* Writes compressed images: the kernel invalidates the frame buffer
+       * decompression caches when the fragment job is done.
+       */
+      bool fbdc_invalidate : 1;
    };
 
    /* PDS pixel event for partial renders do not depend on the view index. */
@@ -103,6 +111,14 @@ struct pvr_render_job {
          bool d : 1;
          bool s : 1;
       } load, store;
+
+      /* The views that leave the load out:
+       * pvr_renderpass_hwsetup_render::depth_noload_view_mask.
+       */
+      struct {
+         uint32_t d;
+         uint32_t s;
+      } noload_view_mask;
 
       pvr_dev_addr_t addr;
       uint32_t stride;
@@ -126,34 +142,34 @@ struct pvr_render_job {
 
    uint32_t pixel_output_width;
 
-   uint8_t max_shared_registers;
+   uint32_t max_shared_registers;
 
    /* Upper limit for tiles in flight, '0' means use default limit based
     * on partition store.
     */
    uint32_t max_tiles_in_flight;
 
-   uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
-                         [ROGUE_NUM_PBESTATE_REG_WORDS];
    uint64_t pr_pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
                             [ROGUE_NUM_PBESTATE_REG_WORDS];
 
    struct pvr_view_state {
-      struct {
+      /* view_count of them, indexed by the view index. */
+      struct pvr_job_view {
          uint32_t pds_pixel_event_data_offset;
+         /* The slice of a 3D image is in these, not in the end of tile
+          * program.
+          */
+         uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
+                               [ROGUE_NUM_PBESTATE_REG_WORDS];
          uint64_t pds_bgnd_reg_values[ROGUE_NUM_CR_PDS_BGRND_WORDS];
          uint64_t pr_pds_bgnd_reg_values[ROGUE_NUM_CR_PDS_BGRND_WORDS];
-      } view[PVR_MAX_MULTIVIEW];
+      } *view;
+      uint32_t view_count;
 
       /* True if pds_pixel_event_data_offset should be taken from the first
        * element of the view array. Otherwise view_index should be used.
        */
       bool force_pds_pixel_event_data_offset_zero : 1;
-
-      /* True if a partial render job uses the same EOT program data for a
-       * pixel event as the fragment job and not from the scratch buffer.
-       */
-      bool use_pds_pixel_event_data_offset : 1;
 
       /* True if first_pds_bgnd_reg_values should be taken from the first
        * element of the view array. Otherwise view_index should be used.
@@ -162,9 +178,30 @@ struct pvr_render_job {
 
       struct pvr_rt_dataset **rt_datasets;
 
+      /* All views render with the first of rt_datasets, as the layers of a
+       * layered sub command (pvr_sub_cmd_gfx::layered) do.
+       */
+      bool single_rt_dataset : 1;
+
       uint32_t view_index;
    } view_state;
 };
+
+static inline struct pvr_rt_dataset *
+pvr_render_job_view_rt_dataset(const struct pvr_render_job *job,
+                               uint32_t view_index)
+{
+   const struct pvr_view_state *view_state = &job->view_state;
+   const uint32_t index = view_state->single_rt_dataset ? 0 : view_index;
+
+   return view_state->rt_datasets[index];
+}
+
+static inline struct pvr_rt_dataset *
+pvr_render_job_rt_dataset(const struct pvr_render_job *job)
+{
+   return pvr_render_job_view_rt_dataset(job, job->view_state.view_index);
+}
 
 #ifdef PVR_PER_ARCH
 

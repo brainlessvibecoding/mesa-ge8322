@@ -74,15 +74,23 @@ usclib_barrier(uint num_slots, uint counter_offset, uint sequence_offset)
 
    bool all_slots_done = load_barrier_counter() == num_slots;
    if (all_slots_done) {
+      /* A task woken right after the last store could still read the old
+       * value of the sequence number; it reads the counter at 0 then.
+       */
       if (is_inst_zero) {
-         store_barrier_counter(0);
          store_barrier_sequence(sequence + 1);
+         store_barrier_counter(0);
       }
    } else {
+      /* The counter is back at 0 only once the barrier is done, and the
+       * sequence number has moved on even if a task already entered the next
+       * one.
+       */
       do {
          nir_mutex_pco(PCO_MUTEX_ID_BARRIER, PCO_MUTEX_OP_RELEASE_SLEEP);
          nir_mutex_pco(PCO_MUTEX_ID_BARRIER, PCO_MUTEX_OP_LOCK);
-      } while (load_barrier_sequence() == sequence);
+      } while (load_barrier_counter() != 0 &&
+               load_barrier_sequence() == sequence);
    }
 
    nir_mutex_pco(PCO_MUTEX_ID_BARRIER, PCO_MUTEX_OP_RELEASE_WAKEUP);

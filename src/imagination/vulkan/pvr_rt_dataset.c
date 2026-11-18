@@ -72,5 +72,6 @@ void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset)
 
    pvr_free_list_destroy(rt_dataset->local_free_list);
 
+   simple_mtx_destroy(&rt_dataset->submit_mtx);
    vk_free(&device->vk.alloc, rt_dataset);
 }

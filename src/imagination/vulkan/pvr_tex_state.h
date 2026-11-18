@@ -46,6 +46,11 @@
  */
 #define PVR_TEXFLAGS_BUFFER BITFIELD_BIT(2U)
 
+/**
+ * \brief Frame buffer compression in 8x8 tiles.
+ */
+#define PVR_TEXFLAGS_FBC BITFIELD_BIT(3U)
+
 /** Parameters for #pvr_pack_tex_state(). */
 struct pvr_texture_state_info {
    VkFormat format;
@@ -106,6 +111,7 @@ struct pvr_texture_state_info {
 
    uint32_t layer_size;
    uint32_t buffer_elems;
+   uint32_t buffer_offset;
    uint32_t z_slice;
 
    /**

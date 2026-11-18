@@ -51,6 +51,9 @@ enum pvr_query_copy_data {
    _PVR_QUERY_COPY_DATA_COUNT,
 };
 
+/** Query copy shader flag, beside the VkQueryResultFlags: 64-bit results. */
+#define PVR_QUERY_COPY_FLAG_RESULT_64 (1u << 31)
+
 /** Query reset shader data; shared registers. */
 enum pvr_query_reset_data {
    PVR_QUERY_RESET_DATA_INDEX_COUNT,
@@ -148,10 +151,21 @@ enum pvr_idfwdf_sr_data {
 #define PVR_PCK_INFO_SCALE_OFFSET 6U
 #define PVR_PCK_INFO_ROUNDZERO_OFFSET 7U
 #define PVR_PCK_INFO_UNORM_OFFSET 8U
+#define PVR_PCK_INFO_SWAP_RB_OFFSET 9U
 #define PVR_PCK_INFO_SPLIT_BIT BITFIELD_BIT(PVR_PCK_INFO_SPLIT_OFFSET)
 #define PVR_PCK_INFO_SCALE_BIT BITFIELD_BIT(PVR_PCK_INFO_SCALE_OFFSET)
 #define PVR_PCK_INFO_ROUNDZERO_BIT BITFIELD_BIT(PVR_PCK_INFO_ROUNDZERO_OFFSET)
 #define PVR_PCK_INFO_UNORM_BIT BITFIELD_BIT(PVR_PCK_INFO_UNORM_OFFSET)
+#define PVR_PCK_INFO_SWAP_RB_BIT BITFIELD_BIT(PVR_PCK_INFO_SWAP_RB_OFFSET)
+/* Integer formats with channels of fewer than 32 bits: the size of each
+ * channel (0 for one not clamped) and whether they are signed or unsigned.
+ */
+#define PVR_PCK_INFO_INT_SIZE_OFFSET(c) (10U + 5U * (c))
+#define PVR_PCK_INFO_INT_SIZE_LENGTH 5U
+#define PVR_PCK_INFO_INT_CLAMP_OFFSET 30U
+#define PVR_PCK_INFO_INT_CLAMP_LENGTH 2U
+#define PVR_PCK_INFO_INT_CLAMP_UINT 1U
+#define PVR_PCK_INFO_INT_CLAMP_SINT 2U
 
 /** Fragment shader metadata bit offsets. */
 #define PVR_FS_META_ALPHA_TO_ONE_OFFSET 0U

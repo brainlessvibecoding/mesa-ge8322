@@ -3282,6 +3282,9 @@ system_value("front_face_op_pco", 1, bit_sizes=[32])
 
 system_value("fs_meta_pco", 1, bit_sizes=[32])
 
+# The range that fragment depth is clamped to: lowest, highest.
+system_value("depth_clamp_pco", 2, bit_sizes=[32])
+
 intrinsic("flush_tile_buffer_pco", src_comp=[1, 1], indices=[BASE, RANGE])
 
 intrinsic("dummy_load_store_pco", indices=[BASE])
@@ -3292,6 +3295,11 @@ intrinsic("pack_pco", src_comp=[0], dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORD
 intrinsic("unpack_pco", src_comp=[1], dest_comp=0, flags=[CAN_ELIMINATE, CAN_REORDER], indices=[FORMAT], bit_sizes=[32])
 intrinsic("pck_prog_pco", src_comp=[0, 1], dest_comp=0, flags=[CAN_ELIMINATE, CAN_REORDER], indices=[SCALE, ROUNDZERO], bit_sizes=[32])
 
+# vector_extract_pco(vector, index)
+# The component of vector at index, which is not negative; an index past the
+# end reads the last component.
+intrinsic("vector_extract_pco", src_comp=[0, 1], dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
+
 # uvsw_write_pco(offset/address, data)
 intrinsic("uvsw_write_pco", src_comp=[1, 0], bit_sizes=[32])
 
@@ -3300,6 +3308,9 @@ intrinsic("load_vtxin_pco", src_comp=[1], dest_comp=0, bit_sizes=[32])
 
 # load_coeff_pco(offset)
 intrinsic("load_coeff_pco", src_comp=[1], dest_comp=0, bit_sizes=[32])
+
+# store_coeff_pco(data, offset): coefficient register BASE + offset
+intrinsic("store_coeff_pco", src_comp=[0, 1], indices=[BASE], bit_sizes=[32])
 
 # frag_store_pco(data, offset/base)
 intrinsic("frag_store_pco", src_comp=[1], indices=[BASE], bit_sizes=[32])

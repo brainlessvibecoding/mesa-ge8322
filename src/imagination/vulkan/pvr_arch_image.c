@@ -19,6 +19,7 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_tex_state.h"
+#include "pvr_nir_lower_ycbcr.h"
 #include "pvr_ycbcr.h"
 
 static void pvr_adjust_non_compressed_view(const struct pvr_image *image,
@@ -87,6 +88,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
 
    image = pvr_image_view_get_image(iview);
    const struct pvr_image_plane *plane;
+   bool plane_view = false;
 
    const struct vk_format_ycbcr_info *ycbcr_image =
       vk_format_get_ycbcr_info(image->vk.format);
@@ -94,6 +96,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       vk_format_get_ycbcr_info(iview->vk.format);
    if (ycbcr_image && !ycbcr_iview) {
       plane = pvr_plane_from_aspect_const(image, iview->vk.aspects);
+      plane_view = true;
    } else {
       plane = &image->planes[0];
    }
@@ -113,13 +116,27 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
                    info.type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
    info.array_size = iview->vk.layer_count;
    info.offset = iview->vk.base_array_layer * plane->layer_size;
+
+   /* A view of one plane of a multi-planar image is that plane: its
+    * subsampled size, from where the plane starts.
+    */
+   if (plane_view) {
+      const uint8_t p = plane - image->planes;
+
+      info.extent.width /= ycbcr_image->planes[p].denominator_scales[0];
+      info.extent.height /= ycbcr_image->planes[p].denominator_scales[1];
+      if (!image->disjoint)
+         info.offset += plane->offset;
+   }
    info.mipmaps_present = (image->vk.mip_levels > 1) ? true : false;
    info.stride = plane->physical_extent.width;
    info.tex_state_type = PVR_TEXTURE_STATE_SAMPLE;
    info.mem_layout = image->memlayout;
-   info.flags = 0;
+   info.flags = image->fbc ? PVR_TEXFLAGS_FBC : 0;
    info.sample_count = image->vk.samples;
-   info.addr = image->dev_addr;
+   info.addr = plane_view && image->disjoint
+                  ? pvr_image_plane_dev_addr(image, plane - image->planes)
+                  : image->dev_addr;
 
    info.format = pCreateInfo->format;
    info.layer_size = plane->layer_size;
@@ -162,17 +179,21 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
 
       info.swap_chroma = conversion->state.mapping[0] == VK_COMPONENT_SWIZZLE_B;
 
-      info.csc_coeff_index = pvr_ycbcr_csc_index(conversion);
+      /* The shader converts what pvr_ycbcr_chroma_in_shader() leaves it. */
+      if (pvr_ycbcr_chroma_in_shader(&conversion->state))
+         info.csc_coeff_index = PVR_YCBCR_SLOT_RGB_IDENTITY;
+      else
+         info.csc_coeff_index = pvr_ycbcr_csc_index(conversion);
 
       pvr_csb_pack (&iview->sampler_words[0], TEXSTATE_SAMPLER_WORD0, cfg) {
          cfg.texaddr_plane2_lo =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[1].offset);
+            pvr_image_plane_dev_addr(image, 1);
       }
       pvr_csb_pack (&iview->sampler_words[1], TEXSTATE_SAMPLER_WORD1, cfg) {
          cfg.texaddr_plane2_hi =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[1].offset);
+            pvr_image_plane_dev_addr(image, 1);
          cfg.texaddr_plane3 =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[2].offset);
+            pvr_image_plane_dev_addr(image, 2);
       }
    } else {
       vk_component_mapping_to_pipe_swizzle(iview->vk.swizzle, input_swizzle);
@@ -306,7 +327,19 @@ PVR_PER_ARCH(CreateBufferView)(VkDevice _device,
    /* The range of the buffer view shouldn't be smaller than one texel. */
    assert(bview->vk.range >= vk_format_get_blocksize(bview->vk.format));
 
-   bview->num_rows = DIV_ROUND_UP(bview->vk.elements, PVR_BUFFER_VIEW_WIDTH);
+   /* Texture addresses are in 32-bit units, while storage texel buffer views
+    * may start at any texel. Such a view gets the texture state of the 32-bit
+    * boundary below its start, and image loads and stores add the texels in
+    * between to their index; uniform texel buffer views start on a boundary.
+    */
+   const uint32_t texel_size = vk_format_get_blocksize(bview->vk.format);
+   const uint32_t unaligned_size =
+      pCreateInfo->offset % ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_TEXADDR_ALIGNMENT;
+   assert(unaligned_size % texel_size == 0);
+
+   bview->num_rows =
+      DIV_ROUND_UP(unaligned_size / texel_size + bview->vk.elements,
+                   PVR_BUFFER_VIEW_WIDTH);
 
    info.base_level = 0U;
    info.mip_levels = 1U;
@@ -317,7 +350,8 @@ PVR_PER_ARCH(CreateBufferView)(VkDevice _device,
    info.sample_count = 1U;
    info.stride = PVR_BUFFER_VIEW_WIDTH;
    info.offset = 0U;
-   info.addr = PVR_DEV_ADDR_OFFSET(buffer->dev_addr, pCreateInfo->offset);
+   info.addr = PVR_DEV_ADDR_OFFSET(buffer->dev_addr,
+                                   pCreateInfo->offset - unaligned_size);
    info.mem_layout = PVR_MEMLAYOUT_LINEAR;
    info.is_cube = false;
    info.type = VK_IMAGE_VIEW_TYPE_2D;
@@ -326,6 +360,7 @@ PVR_PER_ARCH(CreateBufferView)(VkDevice _device,
    info.flags = PVR_TEXFLAGS_INDEX_LOOKUP;
    info.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
    info.buffer_elems = bview->vk.elements;
+   info.buffer_offset = unaligned_size / texel_size;
 
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, tpu_array_textures))
       info.array_size = 1U;

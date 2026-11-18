@@ -69,6 +69,10 @@ VkResult pvr_drm_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
 
 VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr);
 VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve);
+VkResult pvr_drm_winsys_buffer_sync(struct pvr_winsys_bo *bo,
+                                    uint64_t offset,
+                                    uint64_t size,
+                                    bool invalidate);
 
 VkResult pvr_drm_heap_alloc_carveout(struct pvr_winsys_heap *const heap,
                                      const pvr_dev_addr_t carveout_dev_addr,
@@ -79,6 +83,12 @@ VkResult pvr_drm_winsys_heap_alloc(struct pvr_winsys_heap *heap,
                                    uint64_t size,
                                    uint64_t alignment,
                                    struct pvr_winsys_vma **vma_out);
+VkResult pvr_drm_winsys_heap_alloc_placed(struct pvr_winsys_heap *heap,
+                                          pvr_dev_addr_t addr,
+                                          bool high,
+                                          uint64_t size,
+                                          uint64_t alignment,
+                                          struct pvr_winsys_vma **const vma_out);
 void pvr_drm_winsys_heap_free(struct pvr_winsys_vma *vma);
 
 VkResult pvr_drm_winsys_vma_map(struct pvr_winsys_vma *vma,
@@ -87,6 +97,15 @@ VkResult pvr_drm_winsys_vma_map(struct pvr_winsys_vma *vma,
                                 uint64_t size,
                                 pvr_dev_addr_t *dev_addr_out);
 void pvr_drm_winsys_vma_unmap(struct pvr_winsys_vma *vma);
+VkResult pvr_drm_winsys_vma_map_range(struct pvr_winsys_vma *vma,
+                                      uint64_t vma_offset,
+                                      struct pvr_winsys_bo *bo,
+                                      uint64_t offset,
+                                      uint64_t size);
+void pvr_drm_winsys_vma_unmap_range(struct pvr_winsys_vma *vma,
+                                    uint64_t vma_offset,
+                                    struct pvr_winsys_bo *bo,
+                                    uint64_t size);
 
 /*******************************************
    helper macros

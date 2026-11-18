@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 typedef struct nir_shader nir_shader;
+struct vk_ycbcr_conversion_state;
 
 typedef const struct vk_ycbcr_conversion_state *(
    *nir_pvr_ycbcr_conversion_lookup_cb)(const void *data,
@@ -18,5 +19,8 @@ typedef const struct vk_ycbcr_conversion_state *(
 bool nir_pvr_lower_ycbcr_tex(nir_shader *nir,
                              nir_pvr_ycbcr_conversion_lookup_cb cb,
                              const void *cb_data);
+
+bool pvr_ycbcr_chroma_in_shader(
+   const struct vk_ycbcr_conversion_state *conversion);
 
 #endif /* PVR_NIR_LOWER_YCBCR_H */

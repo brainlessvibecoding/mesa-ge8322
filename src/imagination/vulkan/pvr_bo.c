@@ -257,19 +257,6 @@ bool pvr_bo_store_dump(struct pvr_device *const device)
    return pvr_dump_end(&ctx);
 }
 
-void pvr_bo_list_dump(struct pvr_dump_ctx *const ctx,
-                      const struct list_head *const bo_list,
-                      const uint32_t nr_bos)
-{
-   const uint32_t real_nr_bos = nr_bos ? nr_bos : list_length(bo_list);
-   const uint32_t nr_bos_log10 = u32_dec_digits(real_nr_bos);
-   uint32_t bo_idx = 0;
-
-   list_for_each_entry (struct pvr_bo, bo, bo_list, link) {
-      pvr_bo_dump_line(ctx, bo, bo_idx++, nr_bos_log10);
-   }
-}
-
 static uint32_t pvr_bo_alloc_to_winsys_flags(uint64_t flags)
 {
    uint32_t ws_flags = 0;
@@ -502,6 +489,11 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
  *
  * \sa #pvr_bo_suballocator_fini()
  */
+/* How many buffer objects a sub-allocator keeps once all their
+ * sub-allocations are freed.
+ */
+#define PVR_SUBALLOCATOR_MAX_CACHED_BOS 8U
+
 void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
                               struct pvr_winsys_heap *heap,
                               struct pvr_device *device,
@@ -513,6 +505,7 @@ void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
       .heap = heap,
    };
 
+   list_inithead(&allocator->bos_cached);
    simple_mtx_init(&allocator->mtx, mtx_plain);
 }
 
@@ -526,7 +519,11 @@ void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
 void pvr_bo_suballocator_fini(struct pvr_suballocator *allocator)
 {
    pvr_bo_free(allocator->device, allocator->bo);
-   pvr_bo_free(allocator->device, allocator->bo_cached);
+
+   list_for_each_entry_safe (struct pvr_bo, bo, &allocator->bos_cached, link) {
+      list_del(&bo->link);
+      pvr_bo_free(allocator->device, bo);
+   }
 
    simple_mtx_destroy(&allocator->mtx);
 }
@@ -578,7 +575,8 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
     */
    align = MAX2(align, cache_line_size);
    assert(util_is_power_of_two_nonzero(align));
-   aligned_size = ALIGN_POT(size, align);
+   /* An empty allocation still gets an address inside the buffer object. */
+   aligned_size = ALIGN_POT(MAX2(size, 1), align);
 
    simple_mtx_lock(&allocator->mtx);
 
@@ -610,15 +608,13 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
 
    alloc_size = MAX2(aligned_size, ALIGN_POT(allocator->default_size, align));
 
-   if (allocator->bo_cached) {
-      struct pvr_winsys_bo *bo_cached = allocator->bo_cached->bo;
-
-      if (alloc_size <= bo_cached->size)
-         allocator->bo = allocator->bo_cached;
-      else
-         pvr_bo_free(allocator->device, allocator->bo_cached);
-
-      allocator->bo_cached = NULL;
+   list_for_each_entry (struct pvr_bo, bo, &allocator->bos_cached, link) {
+      if (alloc_size <= bo->bo->size) {
+         list_del(&bo->link);
+         allocator->bos_cached_count--;
+         allocator->bo = bo;
+         break;
+      }
    }
 
    if (!allocator->bo) {
@@ -666,9 +662,15 @@ void pvr_bo_suballoc_free(struct pvr_suballoc_bo *suballoc_bo)
 
    simple_mtx_lock(&suballoc_bo->allocator->mtx);
 
+   /* Keep a few buffer objects whose sub-allocations were all freed: command
+    * buffers that upload for every draw fill several of them a frame, and
+    * creating one costs a kernel buffer object mapped for the CPU and GPU.
+    */
    if (p_atomic_read(&suballoc_bo->bo->ref_count) == 1 &&
-       !suballoc_bo->allocator->bo_cached) {
-      suballoc_bo->allocator->bo_cached = suballoc_bo->bo;
+       suballoc_bo->allocator->bos_cached_count <
+          PVR_SUBALLOCATOR_MAX_CACHED_BOS) {
+      list_add(&suballoc_bo->bo->link, &suballoc_bo->allocator->bos_cached);
+      suballoc_bo->allocator->bos_cached_count++;
    } else {
       pvr_bo_free(suballoc_bo->allocator->device, suballoc_bo->bo);
    }

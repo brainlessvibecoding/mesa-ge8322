@@ -233,6 +233,45 @@ pvr_encode_burst(struct pvr_pds_const_map_entry_write_state *entry_write_state,
       destination,                              \
       PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_DEST_COMMON_STORE)
 
+/* Encodes the DMA of a uniform buffer range into the common store, whose
+ * source and size the driver writes for each draw.
+ */
+static uint32_t pvr_encode_ubo_burst(
+   struct pvr_pds_const_map_entry_write_state *entry_write_state,
+   bool last_dma,
+   bool halt,
+   unsigned int const32,
+   unsigned int const64,
+   const struct pvr_pds_buffer *buffer)
+{
+   struct pvr_const_map_entry_constant_buffer *ubo_entry;
+   uint32_t control;
+
+   control = buffer->size_in_dwords
+             << PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_BSIZE_SHIFT;
+   control |= buffer->destination
+              << PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_AO_SHIFT;
+   control |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_CMODE_CACHED |
+              PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_DEST_COMMON_STORE;
+
+   if (last_dma)
+      control |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_LAST_EN;
+
+   ubo_entry = pvr_prepare_next_pds_const_map_entry(entry_write_state,
+                                                    sizeof(*ubo_entry));
+   ubo_entry->type = PVR_PDS_CONST_MAP_ENTRY_TYPE_CONSTANT_BUFFER;
+   ubo_entry->const_offset = const64 * 2;
+   ubo_entry->buffer_id = buffer->buffer_id;
+   ubo_entry->control_const_offset = const32;
+   ubo_entry->control = control;
+
+   return pvr_pds_inst_encode_dout(0,
+                                   halt,
+                                   R32_C(const32),
+                                   R64_C(const64),
+                                   PVR_ROGUE_PDSINST_DSTDOUT_DOUTD);
+}
+
 static uint32_t pvr_encode_direct_write(
    struct pvr_pds_const_map_entry_write_state *entry_write_state,
    bool last_dma,
@@ -593,20 +632,19 @@ void pvr_pds_generate_vertex_primary_program(
       pvr_write_draw_index_control =
          pvr_find_constant(const_usage, RESERVE_32BIT, "Draw Index DOUTW Ctrl");
 
-      /* Set draw index to 0 for non-indirect variants. */
+      /* Load the draw index from a constant for non-indirect variants. */
       if ((input_program->flags & PVR_PDS_VERTEX_FLAGS_DRAW_INDIRECT_VARIANT) ==
           0) {
-         struct pvr_const_map_entry_literal32 *literal_entry;
+         struct pvr_const_map_entry_draw_index *draw_index_entry;
 
          draw_index =
             pvr_find_constant(const_usage, RESERVE_32BIT, "draw_index");
 
-         literal_entry =
+         draw_index_entry =
             pvr_prepare_next_pds_const_map_entry(&entry_write_state,
-                                                 sizeof(*literal_entry));
-         literal_entry->type = PVR_PDS_CONST_MAP_ENTRY_TYPE_LITERAL32;
-         literal_entry->const_offset = draw_index;
-         literal_entry->literal_value = 0;
+                                                 sizeof(*draw_index_entry));
+         draw_index_entry->type = PVR_PDS_CONST_MAP_ENTRY_TYPE_DRAW_INDEX;
+         draw_index_entry->const_offset = draw_index;
       }
    }
 
@@ -1606,6 +1644,21 @@ void pvr_pds_generate_descriptor_upload_program(
       bool last_dma = (++running_dma_count == total_dma_count);
       bool halt = last_dma && !input_program->secondary_program_present;
 
+      if (buffer->type == PVR_BUFFER_TYPE_UBO) {
+         PVR_PDS_MODE_TOGGLE(code_section,
+                             instruction,
+                             pvr_encode_ubo_burst(&entry_write_state,
+                                                  last_dma,
+                                                  halt,
+                                                  next_const32,
+                                                  next_const64,
+                                                  buffer));
+
+         next_const64++;
+         next_const32++;
+         continue;
+      }
+
       switch (buffer->type) {
       case PVR_BUFFER_TYPE_DYNAMIC:
       case PVR_BUFFER_TYPE_PUSH_CONSTS:
@@ -1618,7 +1671,9 @@ void pvr_pds_generate_descriptor_upload_program(
       case PVR_BUFFER_TYPE_SPILL_INFO:
       case PVR_BUFFER_TYPE_SCRATCH_INFO:
       case PVR_BUFFER_TYPE_SAMPLE_LOCATIONS:
-      case PVR_BUFFER_TYPE_GLOBAL_SHMEM: {
+      case PVR_BUFFER_TYPE_GLOBAL_SHMEM:
+      case PVR_BUFFER_TYPE_POLY_PARAMS:
+      case PVR_BUFFER_TYPE_DEPTH_CLAMP: {
          struct pvr_const_map_entry_special_buffer *special_buffer_entry;
 
          special_buffer_entry =
@@ -1632,6 +1687,12 @@ void pvr_pds_generate_descriptor_upload_program(
          switch (buffer->type) {
          case PVR_BUFFER_TYPE_DYNAMIC:
             special_buffer_entry->data = buffer->desc_set;
+            break;
+
+         case PVR_BUFFER_TYPE_SPILL_INFO:
+         case PVR_BUFFER_TYPE_SCRATCH_INFO:
+            /* Which shader of the program's stages it is for. */
+            special_buffer_entry->data = buffer->buffer_id;
             break;
 
          default:

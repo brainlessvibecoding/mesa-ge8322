@@ -1406,5 +1406,7 @@ void pvr_arch_transfer_ctx_destroy(struct pvr_transfer_ctx *const ctx)
    pvr_transfer_ctx_shaders_fini(device, ctx);
    device->ws->ops->transfer_ctx_destroy(ctx->ws_ctx);
    pvr_ctx_reset_cmd_fini(device, &ctx->reset_cmd);
+   vk_free(&device->vk.alloc, ctx->join);
+   vk_free(&device->vk.alloc, ctx->submit);
    vk_free(&device->vk.alloc, ctx);
 }

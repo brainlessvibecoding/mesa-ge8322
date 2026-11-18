@@ -13,11 +13,33 @@
 #include "libcl.h"
 #include "util/u_math.h"
 
+/* Linear textures have a stride state, whose word 1 has another layout:
+ * neither base level nor depth, and the level count at another place.
+ */
+static inline bool
+tex_state_is_stride(uint4 tex_state)
+{
+   uint32_t texstate_image_word0[] = {tex_state.x, tex_state.y};
+   struct ROGUE_TEXSTATE_IMAGE_WORD0 texstate_image_struct;
+
+   ROGUE_TEXSTATE_IMAGE_WORD0_unpack(texstate_image_word0, &texstate_image_struct);
+
+   return texstate_image_struct.textype == ROGUE_TEXSTATE_TEXTYPE_STRIDE;
+}
 
 uint
 usclib_tex_state_levels(uint4 tex_state)
 {
    uint32_t texstate_image_word1[] = {tex_state.z, tex_state.w};
+
+   if (tex_state_is_stride(tex_state)) {
+      struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 texstate_stride_struct;
+
+      ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_stride_struct);
+
+      return texstate_stride_struct.num_mip_levels;
+   }
+
    struct ROGUE_TEXSTATE_IMAGE_WORD1 texstate_image_struct;
 
    ROGUE_TEXSTATE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_image_struct);
@@ -34,6 +56,24 @@ usclib_tex_state_samples(uint4 tex_state)
    ROGUE_TEXSTATE_IMAGE_WORD0_unpack(texstate_image_word0, &texstate_image_struct);
 
    return 1 << texstate_image_struct.smpcnt;
+}
+
+/* The components whose swizzle selects a constant one, as robustImageAccess2
+ * reads them out of bounds. swiz0 to swiz3 are those of R, G, B and A, as the
+ * driver packs them.
+ */
+uint4
+usclib_tex_state_swizzle_ones(uint4 tex_state)
+{
+   uint32_t texstate_image_word0[] = {tex_state.x, tex_state.y};
+   struct ROGUE_TEXSTATE_IMAGE_WORD0 texstate_image_struct;
+
+   ROGUE_TEXSTATE_IMAGE_WORD0_unpack(texstate_image_word0, &texstate_image_struct);
+
+   return (uint4)(texstate_image_struct.swiz0 == ROGUE_TEXSTATE_SWIZ_SRC_ONE,
+                  texstate_image_struct.swiz1 == ROGUE_TEXSTATE_SWIZ_SRC_ONE,
+                  texstate_image_struct.swiz2 == ROGUE_TEXSTATE_SWIZ_SRC_ONE,
+                  texstate_image_struct.swiz3 == ROGUE_TEXSTATE_SWIZ_SRC_ONE);
 }
 
 uint2
@@ -55,6 +95,9 @@ usclib_tex_state_array_max(uint4 tex_state)
    uint32_t texstate_image_word1[] = {tex_state.z, tex_state.w};
    struct ROGUE_TEXSTATE_IMAGE_WORD1 texstate_image_struct;
 
+   if (tex_state_is_stride(tex_state))
+      return 0;
+
    ROGUE_TEXSTATE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_image_struct);
 
    return texstate_image_struct.depth;
@@ -71,11 +114,13 @@ usclib_tex_state_size(uint4 tex_state, uint num_comps, enum glsl_sampler_dim dim
    ROGUE_TEXSTATE_IMAGE_WORD0_unpack(texstate_image_word0, &texstate_image_struct0);
    ROGUE_TEXSTATE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_image_struct1);
 
-   lod += texstate_image_struct1.baselevel;
+   bool stride = tex_state_is_stride(tex_state);
+
+   lod += stride ? 0 : texstate_image_struct1.baselevel;
 
    uint3 size_comps = (uint3)(texstate_image_struct0.width + 1,
                               texstate_image_struct0.height + 1,
-                              texstate_image_struct1.depth + 1);
+                              stride ? 1 : texstate_image_struct1.depth + 1);
 
    if (is_array)
       --num_comps;
@@ -99,6 +144,9 @@ usclib_tex_state_base_level(uint4 tex_state)
    uint32_t texstate_image_word1[] = {tex_state.z, tex_state.w};
    struct ROGUE_TEXSTATE_IMAGE_WORD1 texstate_image_struct;
 
+   if (tex_state_is_stride(tex_state))
+      return 0;
+
    ROGUE_TEXSTATE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_image_struct);
 
    return texstate_image_struct.baselevel;
@@ -113,6 +161,47 @@ usclib_smp_state_mipfilter(uint4 smp_state)
    ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(texstate_sampler_word0, &texstate_sampler_struct);
 
    return texstate_sampler_struct.mipfilter;
+}
+
+/* Whether floor(x) is odd. */
+static inline bool
+is_odd(float x)
+{
+   return floor(x) != 2.0f * floor(x * 0.5f);
+}
+
+/* Whether the coordinates lie in a mirrored period of a FLIP axis of a size
+ * that is not a power of two, bit 0 for u and bit 1 for v. On cores without
+ * image state v2 the texture unit mirrors such an axis before it adds a texel
+ * offset, and a gather returns the two texels along it in ascending order,
+ * the reverse of their order in a mirrored period. The size is that of the
+ * base level, whichever level is sampled, as the texture unit goes by it. A
+ * gather's pair starts at texel floor(coord * size - 0.5); the period of
+ * floor(coord * size) is taken instead, which differs only for the pair that
+ * crosses into a period, whose two texels are the same after mirroring.
+ */
+uint
+usclib_tex_flip_npot_mirrored(uint4 tex_state, uint4 smp_state, float2 coords)
+{
+   uint32_t texstate_sampler_word0[] = {smp_state.x, smp_state.y};
+   struct ROGUE_TEXSTATE_SAMPLER_WORD0 texstate_sampler_struct;
+
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(texstate_sampler_word0, &texstate_sampler_struct);
+
+   uint3 size = usclib_tex_state_size(tex_state, 2, GLSL_SAMPLER_DIM_2D, false, false, 0);
+   uint mirrored = 0;
+
+   if (texstate_sampler_struct.addrmode_u == ROGUE_TEXSTATE_ADDRMODE_FLIP &&
+       !util_is_power_of_two_nonzero(size.x) &&
+       is_odd(coords.x))
+      mirrored |= 1;
+
+   if (texstate_sampler_struct.addrmode_v == ROGUE_TEXSTATE_ADDRMODE_FLIP &&
+       !util_is_power_of_two_nonzero(size.y) &&
+       is_odd(coords.y))
+      mirrored |= 2;
+
+   return mirrored;
 }
 
 float

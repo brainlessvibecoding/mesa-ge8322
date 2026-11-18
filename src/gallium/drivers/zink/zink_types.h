@@ -374,8 +374,8 @@ struct zink_rasterizer_state {
    VkFrontFace front_face;
    VkCullModeFlags cull_mode;
    VkLineRasterizationModeEXT dynamic_line_mode;
-   VkLineRasterizationModeEXT dynamic_line_mode_float; //dynamic_line_mode with smooth lines made plain
    bool lower_gl_point;
+   VkLineRasterizationModeEXT dynamic_line_mode_float; //dynamic_line_mode with smooth lines made plain
    struct zink_rasterizer_hw_state hw_state;
 };
 

@@ -289,7 +289,7 @@ static ioctl_fn_t panthor_driver_ioctls[] = {
 static void *flush_id_mmap;
 
 static void *
-panthor_iomem_mmap(size_t size, int prot, int flags, off64_t offset)
+panthor_iomem_mmap(size_t size, int prot, int flags, int64_t offset)
 {
    switch (offset) {
    case DRM_PANTHOR_USER_FLUSH_ID_MMIO_OFFSET:

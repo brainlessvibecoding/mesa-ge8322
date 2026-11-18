@@ -501,8 +501,22 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
                                   &state->usc_multi_layer_vertex_shader_bo);
       if (result != VK_SUCCESS)
          goto err_free_static_clear_state;
+      state->usc_layered_vertex_shader_bo = NULL;
    } else {
       state->usc_multi_layer_vertex_shader_bo = NULL;
+
+      precomp_data =
+         (pco_precomp_data *)pco_usclib_common[VS_PASSTHROUGH_LAYERED_COMMON];
+
+      result = pvr_gpu_upload_usc(device,
+                                  precomp_data->binary,
+                                  precomp_data->size_dwords * sizeof(uint32_t),
+                                  cache_line_size,
+                                  &state->usc_layered_vertex_shader_bo);
+      if (result != VK_SUCCESS)
+         goto err_free_static_clear_state;
+
+      state->usc_layered_vertex_shader_temps = precomp_data->temps;
    }
 
    precomp_data = (pco_precomp_data *)pco_usclib_common[VS_PASSTHROUGH_COMMON];
@@ -564,6 +578,7 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
                             3,
                             4 * sizeof(uint32_t),
                             1,
+                            PVR_CLEAR_VERTEX_COORDINATES,
                             state_buffer);
    state->vdm_words = state_buffer;
    state_buffer += vdm_state_size_in_dw;
@@ -574,6 +589,7 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
                             4,
                             4 * sizeof(uint32_t),
                             1,
+                            PVR_CLEAR_VERTEX_COORDINATES,
                             state_buffer);
    state->large_clear_vdm_words = state_buffer;
 
@@ -598,6 +614,7 @@ err_free_usc_shader:
 
 err_free_usc_multi_layer_shader:
    pvr_bo_suballoc_free(state->usc_multi_layer_vertex_shader_bo);
+   pvr_bo_suballoc_free(state->usc_layered_vertex_shader_bo);
 
 err_free_static_clear_state:
    vk_free(&device->vk.alloc, state);
@@ -621,6 +638,7 @@ void pvr_device_finish_graphics_static_clear_state(struct pvr_device *device)
    pvr_bo_suballoc_free(state->vertices_bo);
    pvr_bo_suballoc_free(state->usc_vertex_shader_bo);
    pvr_bo_suballoc_free(state->usc_multi_layer_vertex_shader_bo);
+   pvr_bo_suballoc_free(state->usc_layered_vertex_shader_bo);
 
    vk_free(&device->vk.alloc, state);
 }
@@ -789,6 +807,28 @@ void pvr_pds_clear_rta_vertex_shader_program_init_base(
    program->instance_id_register = 3;
 }
 
+/* The layer, the instance id plus the base array layer, follows the xyz
+ * coordinates as for pvr_pds_clear_rta_vertex_shader_program_init_base(),
+ * and the view index follows the layer. Unlike the passthrough shaders, the
+ * vertex shader takes temporaries.
+ */
+void pvr_pds_clear_layered_vertex_shader_program_init_base(
+   struct pvr_pds_vertex_shader_program *program,
+   const struct pvr_suballoc_bo *usc_shader_bo,
+   uint32_t usc_temps)
+{
+   pvr_pds_clear_rta_vertex_shader_program_init_base(program, usc_shader_bo);
+
+   pvr_pds_setup_doutu(&program->usc_task_control,
+                       usc_shader_bo->dev_addr.addr,
+                       usc_temps,
+                       ROGUE_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE,
+                       false);
+
+   program->iterate_view_index = true;
+   program->view_index_register = 4;
+}
+
 VkResult pvr_pds_clear_rta_vertex_shader_program_create_and_upload_code(
    struct pvr_pds_vertex_shader_program *program,
    struct pvr_cmd_buffer *cmd_buffer,
@@ -856,6 +896,7 @@ void pvr_pack_clear_vdm_state(const struct pvr_device_info *const dev_info,
                               uint32_t index_count,
                               uint32_t vs_output_size_in_bytes,
                               uint32_t layer_count,
+                              uint32_t vertex_input_dwords,
                               uint32_t *const state_buffer)
 {
    const uint32_t vs_output_size =
@@ -866,19 +907,11 @@ void pvr_pack_clear_vdm_state(const struct pvr_device_info *const dev_info,
    uint32_t max_instances;
    uint32_t cam_size;
 
-   if (PVR_HAS_FEATURE(dev_info, gs_rta_support)) {
-      needs_instance_count = layer_count > 1;
-
-      /* The layer count should at least be 1. For vkCmdClearAttachment() the
-       * spec. guarantees that the layer count is not 0.
-       */
-      assert(layer_count);
-   } else {
-      needs_instance_count = false;
-      /* FIXME: CTS dynamic rendering tests need RTA emulation for multi-layered
-       * clears.
-       */
-   }
+   /* The layer count should at least be 1. For vkCmdClearAttachment() the
+    * spec. guarantees that the layer count is not 0.
+    */
+   assert(layer_count);
+   needs_instance_count = layer_count > 1;
 
    pvr_arch_calculate_vertex_cam_size(dev_info,
                                       vs_output_size,
@@ -917,7 +950,7 @@ void pvr_pack_clear_vdm_state(const struct pvr_device_info *const dev_info,
        * temporaries separately so we don't need to include them here.
        */
       state5.vs_usc_unified_size =
-         DIV_ROUND_UP(PVR_CLEAR_VERTEX_COORDINATES * sizeof(uint32_t),
+         DIV_ROUND_UP(vertex_input_dwords * sizeof(uint32_t),
                       ROGUE_VDMCTRL_VDM_STATE5_VS_USC_UNIFIED_SIZE_UNIT_SIZE);
       state5.vs_pds_temp_size =
          DIV_ROUND_UP(temps,

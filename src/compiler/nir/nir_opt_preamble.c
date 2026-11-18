@@ -177,6 +177,9 @@ can_move_intrinsic(nir_intrinsic_instr *instr, opt_preamble_ctx *ctx)
    case nir_intrinsic_load_cull_any_enabled_amd:
    case nir_intrinsic_load_cull_small_triangle_precision_amd:
    case nir_intrinsic_load_vbo_base_agx:
+   case nir_intrinsic_load_fs_meta_pco:
+   case nir_intrinsic_load_front_face_op_pco:
+   case nir_intrinsic_load_depth_clamp_pco:
       return true;
 
    /* Intrinsics which can be moved depending on hardware */
@@ -236,6 +239,10 @@ can_move_intrinsic(nir_intrinsic_instr *instr, opt_preamble_ctx *ctx)
    case nir_intrinsic_load_constant_agx:
    case nir_intrinsic_bindless_image_agx:
    case nir_intrinsic_bindless_sampler_agx:
+   case nir_intrinsic_load_tex_state_pco:
+   case nir_intrinsic_load_smp_state_pco:
+   case nir_intrinsic_load_tex_meta_pco:
+   case nir_intrinsic_load_smp_meta_pco:
       return can_move_srcs(&instr->instr, ctx);
 
    /* Image/SSBO loads can be moved if they are CAN_REORDER and their

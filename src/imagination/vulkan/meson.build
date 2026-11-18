@@ -53,6 +53,7 @@ pvr_files = files(
   'pvr_query.c',
   'pvr_robustness.c',
   'pvr_rt_dataset.c',
+  'pvr_shader.c',
   'pvr_spm.c',
   'pvr_usc.c',
   'pvr_wsi.c',
@@ -142,6 +143,12 @@ rogue_files = files(
   'rogue/pvr_dump_csb.c',
 )
 
+# The NIR builders of poly's library: their functions are inlined where they
+# are called, so the header is all the drivers' files need.
+idep_libpoly_headers = declare_dependency(
+  sources : [libpoly_shaders[1]],
+)
+
 powervr_per_arch_libs = []
 
 foreach arch : ['rogue']
@@ -162,6 +169,7 @@ foreach arch : ['rogue']
     ],
     dependencies : [
       dep_valgrind,
+      idep_libpoly_headers,
       idep_nir_headers,
       idep_pco_uscgen_programs_headers,
       idep_pdsc_precomp_programs_headers,
@@ -193,11 +201,13 @@ libvulkan_powervr_mesa = shared_library(
     libpowervr_pdsc,
     libpowervr_pdsc_precomp,
     libpowervr_uscgen,
+    libpoly_nir,
     libvulkan_wsi,
   ],
   dependencies : [
     pvr_deps,
     idep_nir_headers,
+    idep_pco_usclib_headers,
   ],
   c_args : pvr_flags,
   link_args : [

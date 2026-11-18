@@ -163,3 +163,27 @@ const void *pco_shader_binary_data(pco_shader *shader)
       return NULL;
    return shader->binary.data;
 }
+
+/**
+ * \brief Returns the size of the shader's constant data.
+ *
+ * \param[in] shader PCO shader.
+ * \return The size in bytes of the data loaded into the shared registers of
+ *         pco_common_data::const_data.
+ */
+unsigned pco_shader_const_data_size(pco_shader *shader)
+{
+   return shader->nir->constant_data_size;
+}
+
+/**
+ * \brief Returns the shader's constant data.
+ *
+ * \param[in] shader PCO shader.
+ * \return The data loaded into the shared registers of
+ *         pco_common_data::const_data.
+ */
+const void *pco_shader_const_data(pco_shader *shader)
+{
+   return shader->nir->constant_data;
+}

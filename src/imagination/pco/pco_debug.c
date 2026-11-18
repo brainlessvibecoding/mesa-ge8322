@@ -42,6 +42,21 @@ static const struct debug_named_value pco_debug_options[] = {
      PCO_DEBUG_RA_SKIP_OPT,
      "Skip attempting to allocate temps with the optimal amount during RA." },
    { "no_dma_cache", PCO_DEBUG_NO_DMA_CACHE, "Disable DMA cache." },
+   { "no_preamble",
+     PCO_DEBUG_NO_PREAMBLE,
+     "Do not move work on uniforms into a preamble." },
+   { "eager_wdf",
+     PCO_DEBUG_EAGER_WDF,
+     "Wait for loads and samples right after issuing them." },
+   { "no_nir_sched",
+     PCO_DEBUG_NO_NIR_SCHED,
+     "Keep the order of NIR instructions before register allocation." },
+   { "fbc_border",
+     PCO_DEBUG_FBC_BORDER,
+     "Sample the border colour of compressed images in border address modes." },
+   { "no_branch_selects",
+     PCO_DEBUG_NO_BRANCH_SELECTS,
+     "Compute both operands of selects, even costly ones." },
    { "preamble", PCO_DEBUG_PREAMBLE, "Enable preamble shader." },
    DEBUG_NAMED_VALUE_END,
 };
@@ -50,6 +65,7 @@ static const struct debug_named_value pco_debug_print_options[] = {
    { "vs", PCO_DEBUG_PRINT_VS, "Print the IR for vertex shaders." },
    { "fs", PCO_DEBUG_PRINT_FS, "Print the IR for fragment shaders." },
    { "cs", PCO_DEBUG_PRINT_CS, "Print the IR for compute shaders." },
+   { "gs", PCO_DEBUG_PRINT_GS, "Print the IR for geometry shaders." },
    { "all", PCO_DEBUG_PRINT_ALL, "Print the IR for all shaders." },
    { "internal",
      PCO_DEBUG_PRINT_INTERNAL,
@@ -99,4 +115,17 @@ void pco_debug_init(void)
 {
    static util_once_flag flag = UTIL_ONCE_FLAG_INIT;
    util_call_once(&flag, pco_debug_init_once);
+}
+
+/**
+ * \brief Hashes the debug options that change the code that is generated.
+ *
+ * \param[in,out] ctx BLAKE3 context.
+ */
+void pco_hash_debug_options(struct mesa_blake3 *ctx)
+{
+   pco_debug_init();
+
+   _mesa_blake3_update(ctx, &pco_debug, sizeof(pco_debug));
+   _mesa_blake3_update(ctx, pco_skip_passes, strlen(pco_skip_passes));
 }

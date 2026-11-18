@@ -14,11 +14,14 @@
  */
 
 #include "compiler/nir/nir.h"
+#include "util/format/u_formats.h"
+#include "util/mesa-blake3.h"
 
 /* Defines. */
 #define PCO_REG_UNUSED (~0U)
 
 /* Driver-specific forward-declarations. */
+struct nir_builder;
 struct pvr_device_info;
 struct pvr_device_runtime_info;
 
@@ -35,6 +38,7 @@ void pco_ctx_update_dev_info(pco_ctx *ctx,
                              const struct pvr_device_info *dev_info);
 const struct spirv_to_nir_options *pco_spirv_options(void);
 const nir_shader_compiler_options *pco_nir_options(void);
+void pco_hash_debug_options(struct mesa_blake3 *ctx);
 
 void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
 void pco_link_nir(pco_ctx *ctx,
@@ -46,6 +50,11 @@ void pco_rev_link_nir(pco_ctx *ctx, nir_shader *producer, nir_shader *consumer);
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
 
+nir_def *pco_nir_unpack_attrib(struct nir_builder *b,
+                               nir_def *packed_comps[static 4],
+                               nir_alu_type dest_type,
+                               enum pipe_format format);
+
 pco_shader *
 pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx);
 void pco_process_ir(pco_ctx *ctx, pco_shader *shader);
@@ -55,6 +64,8 @@ pco_data *pco_shader_data(pco_shader *shader);
 
 unsigned pco_shader_binary_size(pco_shader *shader);
 const void *pco_shader_binary_data(pco_shader *shader);
+unsigned pco_shader_const_data_size(pco_shader *shader);
+const void *pco_shader_const_data(pco_shader *shader);
 
 void pco_validate_shader(pco_shader *shader, const char *when);
 

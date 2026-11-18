@@ -153,6 +153,14 @@ struct pvr_transfer_ctx {
 
    struct pvr_pds_upload pds_unitex_code[PVR_TRANSFER_MAX_TEXSTATE_DMA]
                                         [PVR_TRANSFER_MAX_UNIFORM_DMA];
+
+   /* The prepares of a submission, allocated on first use: the queue's
+    * submissions, one at a time, all use it.
+    */
+   struct pvr_transfer_submit *submit;
+
+   /* Transfers joined into one job, allocated on first use as submit is. */
+   struct pvr_transfer_join *join;
 };
 
 /******************************************************************************

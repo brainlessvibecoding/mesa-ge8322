@@ -5,6 +5,7 @@ pco_usclib_shader_files = files(
   'common.cl',
   'sync.cl',
   'tex.cl',
+  'tess.cl',
 )
 
 pco_usclib_spv = custom_target(
@@ -17,11 +18,13 @@ pco_usclib_spv = custom_target(
     pco_usclib_shader_files, '--',
     '-I' + join_paths(meson.project_source_root(), 'include'),
     '-I' + join_paths(meson.project_source_root(), 'src/compiler/libcl'),
+    '-I' + join_paths(meson.project_source_root(), 'src/poly/cl'),
     '-I' + join_paths(meson.current_source_dir(), '.'),
     '-I' + join_paths(meson.current_source_dir(), '../..'),
     '-I' + join_paths(meson.current_source_dir(), '../../include'),
     '-I' + join_paths(meson.current_source_dir(), '../../..'),
     '-I' + join_paths(meson.current_build_dir(), '../..'),
+    '-DPOLY_HEAP_OVERFLOW_SINK',
     cl_args,
   ],
   depends : [pco_pygen_sources, pvr_xml_pack],
@@ -37,5 +40,10 @@ pco_usclib = custom_target(
 
 idep_pco_usclib = declare_dependency(
   sources : [pco_usclib],
+  include_directories : include_directories('.'),
+)
+
+idep_pco_usclib_headers = declare_dependency(
+  sources : [pco_usclib[1]],
   include_directories : include_directories('.'),
 )

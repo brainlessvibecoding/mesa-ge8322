@@ -37,6 +37,8 @@ struct pvr_render_pass_attachment {
    VkFormat vk_format;
    uint32_t sample_count;
 
+   VkImageLayout initial_layout;
+
    /* Derived and other state. */
    VkImageAspectFlags aspects;
 
@@ -101,6 +103,11 @@ struct pvr_render_subpass {
 struct pvr_render_pass {
    struct vk_object_base base;
 
+   /* Unlike the pass's address, never that of another pass of the device:
+    * the render states of framebuffers are kept by it (pvr_render_state_key).
+    */
+   uint64_t id;
+
    /* Saved information from pCreateInfo. */
    uint32_t attachment_count;
 
@@ -125,6 +132,13 @@ struct pvr_render_pass {
     * pvr_render_pass::multiview_enabled.
     */
    bool multiview_enabled;
+
+   /* The dependencies on commands before the render pass instance and after
+    * it (srcSubpass or dstSubpass VK_SUBPASS_EXTERNAL), each set merged into
+    * one barrier.
+    */
+   VkMemoryBarrier2 begin_barrier;
+   VkMemoryBarrier2 end_barrier;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_render_pass,

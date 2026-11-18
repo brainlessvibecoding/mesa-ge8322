@@ -266,11 +266,23 @@ spv_to_nir(void *mem_ctx, uint32_t *spirv_map, unsigned spirv_len)
    return nir;
 }
 
+/* Kernel arguments are in shared registers, from the first one, laid out as
+ * their struct in dwords.
+ */
 static nir_def *load_kernel_input(nir_builder *b,
                                   unsigned num_components,
                                   unsigned bit_size,
-                                  unsigned base)
+                                  unsigned offset_B)
 {
+   assert(!(offset_B % sizeof(uint32_t)));
+   unsigned base = offset_B / sizeof(uint32_t);
+
+   if (bit_size == 64) {
+      assert(num_components == 1);
+      return nir_pack_64_2x32(b, nir_load_preamble(b, 2, 32, .base = base));
+   }
+
+   assert(bit_size == 32);
    return nir_load_preamble(b, num_components, bit_size, .base = base);
 }
 
@@ -280,13 +292,42 @@ static nir_def *load_kernel_input(nir_builder *b,
  * \param ctx PCO context.
  * \param nir NIR shader.
  * \param data Shader data.
+ * \param args_dwords Size of the kernel arguments in dwords.
+ * \param spill Whether to set aside shared registers for spill memory.
  * \return The finalized PCO shader.
  */
-static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+static pco_shader *build_shader(pco_ctx *ctx,
+                                nir_shader *nir,
+                                pco_data *data,
+                                unsigned args_dwords,
+                                bool spill)
 {
    pco_preprocess_nir(ctx, nir, data);
    pco_lower_nir(ctx, nir, data);
    pco_postprocess_nir(ctx, nir, data);
+
+   /* The kernel arguments take the first shared registers, the scratch
+    * memory's base address and block size follow them, then those of the
+    * spill memory.
+    */
+   data->common.shareds = MAX2(data->common.shareds, args_dwords);
+   if (data->common.scratch) {
+      data->common.scratch_info = (pco_range){
+         .start = data->common.shareds,
+         .count = 3,
+      };
+
+      data->common.shareds += 3;
+   }
+
+   if (spill) {
+      data->common.spill_info = (pco_range){
+         .start = data->common.shareds,
+         .count = 3,
+      };
+
+      data->common.shareds += 3;
+   }
 
    pco_shader *shader = pco_trans_nir(ctx, nir, data, NULL);
    pco_process_ir(ctx, shader);
@@ -434,6 +475,9 @@ int main(int argc, char *argv[argc])
 
       nir_precomp_print_layout_struct(fp_hdr, &opts, func);
 
+      struct nir_precomp_layout layout = nir_precomp_derive_layout(&opts, func);
+      unsigned args_dwords = DIV_ROUND_UP(layout.size_B, sizeof(uint32_t));
+
       mesa_shader_stage stage = get_shader_stage(func->name);
       bool is_common = is_shader_common(func->name);
 
@@ -483,9 +527,23 @@ int main(int argc, char *argv[argc])
 
             nir_shader *clone = nir_shader_clone(NULL, s);
 
+            /* Whether a kernel spills is only known once its registers are
+             * allocated, so it is built with spill memory first, and again
+             * without where it did not spill.
+             */
             pco_data data = { 0 };
-            pco_shader *shader = build_shader(ctx, clone, &data);
+            pco_shader *shader =
+               build_shader(ctx, clone, &data, args_dwords, true);
             pco_precomp_data precomp_data = pco_get_precomp_data(shader);
+            if (!precomp_data.spill) {
+               ralloc_free(shader);
+               ralloc_free(clone);
+
+               clone = nir_shader_clone(NULL, s);
+               data = (pco_data){ 0 };
+               shader = build_shader(ctx, clone, &data, args_dwords, false);
+               precomp_data = pco_get_precomp_data(shader);
+            }
 
             unsigned binary_size =
                pco_shader_binary_size(shader) + sizeof(precomp_data);

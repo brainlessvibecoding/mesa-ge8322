@@ -64,9 +64,18 @@
 #endif
 
 /**
- * \brief Size of the individual csb buffer object.
+ * \brief Size of the segments of a control stream after the first.
  */
-#define PVR_CMD_BUFFER_CSB_BO_SIZE 4096
+#define PVR_CSB_SEGMENT_SIZE 4096
+
+/**
+ * \brief Size of the first segment of a control stream.
+ *
+ * The stream of a render of a few draws fits in it, and a command buffer of
+ * many such renders, as GSK records for its offscreen images, takes no more
+ * for each.
+ */
+#define PVR_CSB_FIRST_SEGMENT_SIZE 512
 
 struct pvr_device;
 
@@ -80,8 +89,8 @@ enum pvr_cmd_stream_type {
 struct pvr_csb {
    struct pvr_device *device;
 
-   /* Pointer to current csb buffer object */
-   struct pvr_bo *pvr_bo;
+   /* The current segment, suballocated from pvr_device::suballoc_csb. */
+   struct pvr_suballoc_bo *segment;
 
    /* pointers to current bo memory */
    void *start;
@@ -109,10 +118,16 @@ struct pvr_csb {
    } relocation_mark_status;
 #endif
 
-   /* List of csb buffer objects */
-   struct list_head pvr_bo_list;
+   /* The segments of the stream (struct pvr_suballoc_bo). */
+   struct list_head segments;
 
    struct util_dynarray deferred_cs_mem;
+
+   /* Where each state update of a deferred stream starts in deferred_cs_mem,
+    * so that a copy of the stream links on to a new bo only between them.
+    */
+   struct util_dynarray deferred_cs_update_offsets;
+   bool deferred_cs_in_update;
 
    enum pvr_cmd_stream_type stream_type;
 
@@ -145,21 +160,23 @@ static inline VkResult pvr_csb_get_status(const struct pvr_csb *csb)
  */
 static inline bool pvr_csb_is_empty(const struct pvr_csb *csb)
 {
-   return list_is_empty(&csb->pvr_bo_list);
+   return list_is_empty(&csb->segments);
 }
 
 static inline pvr_dev_addr_t
 pvr_csb_get_start_address(const struct pvr_csb *csb)
 {
    if (!pvr_csb_is_empty(csb)) {
-      struct pvr_bo *pvr_bo =
-         list_first_entry(&csb->pvr_bo_list, struct pvr_bo, link);
+      const struct pvr_suballoc_bo *segment =
+         list_first_entry(&csb->segments, struct pvr_suballoc_bo, link);
 
-      return pvr_bo->vma->dev_addr;
+      return segment->dev_addr;
    }
 
    return PVR_DEV_ADDR_INVALID;
 }
+
+void pvr_csb_deferred_update_start(struct pvr_csb *csb);
 
 /** \defgroup CSB relocation marking.
  * Functions and macros related to relocation marking for control stream words.
@@ -223,6 +240,11 @@ static inline void pvr_csb_set_relocation_mark(struct pvr_csb *csb)
 #endif
 
    csb->relocation_mark = csb->next;
+
+   if (csb->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
+      pvr_csb_deferred_update_start(csb);
+      csb->deferred_cs_in_update = true;
+   }
 }
 
 /**
@@ -231,7 +253,7 @@ static inline void pvr_csb_set_relocation_mark(struct pvr_csb *csb)
  * Indicate to csb that the state update is fully formed so it doesn't need to
  * relocate it in case of cs extension.
  */
-static inline void pvr_csb_clear_relocation_mark(UNUSED struct pvr_csb *csb)
+static inline void pvr_csb_clear_relocation_mark(struct pvr_csb *csb)
 {
 #if MESA_DEBUG
    assert(csb->relocation_mark_status == PVR_CSB_RELOCATION_MARK_SET ||
@@ -240,6 +262,8 @@ static inline void pvr_csb_clear_relocation_mark(UNUSED struct pvr_csb *csb)
 
    csb->relocation_mark_status = PVR_CSB_RELOCATION_MARK_CLEARED;
 #endif
+
+   csb->deferred_cs_in_update = false;
 }
 
 /** @} */
@@ -249,7 +273,7 @@ void pvr_csb_init(struct pvr_device *device,
                   enum pvr_cmd_stream_type stream_type,
                   struct pvr_csb *csb);
 void pvr_csb_finish(struct pvr_csb *csb);
-VkResult pvr_csb_bake(struct pvr_csb *csb, struct list_head *bo_list_out);
+VkResult pvr_csb_bake(struct pvr_csb *csb, struct list_head *segments_out);
 
 #ifdef PVR_PER_ARCH
 

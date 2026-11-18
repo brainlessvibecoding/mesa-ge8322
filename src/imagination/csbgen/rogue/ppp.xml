@@ -434,23 +434,19 @@ SOFTWARE.
 
   <struct name="STATE_TERMINATE0" length="1">
     <field name="clip_right" start="18" end="26" type="uint">
-      <doc>Right edge of the clip region in 32 pixel units.</doc>
-      <define name="BLOCK_SIZE_IN_PIXELS" value="32"/>
+      <doc>Right edge of the clip region in units of the screen area of a region header (rogue_get_region_size_xy()).</doc>
     </field>
     <field name="clip_top" start="9" end="17" type="uint">
-      <doc>Top edge of the clip region in 32 pixel units.</doc>
-      <define name="BLOCK_SIZE_IN_PIXELS" value="32"/>
+      <doc>Top edge of the clip region in units of the screen area of a region header (rogue_get_region_size_xy()).</doc>
     </field>
     <field name="clip_bottom" start="0" end="8" type="uint">
-      <doc>Bottom edge of the clip region in 32 pixel units.</doc>
-      <define name="BLOCK_SIZE_IN_PIXELS" value="32"/>
+      <doc>Bottom edge of the clip region in units of the screen area of a region header (rogue_get_region_size_xy()).</doc>
     </field>
   </struct>
 
   <struct name="STATE_TERMINATE1" length="1">
     <field name="clip_left" start="23" end="31" type="uint">
-      <doc>Left edge of the clip region, in 32 pixel units.</doc>
-      <define name="BLOCK_SIZE_IN_PIXELS" value="32"/>
+      <doc>Left edge of the clip region in units of the screen area of a region header (rogue_get_region_size_xy()).</doc>
     </field>
     <field name="render_target" start="0" end="10" type="uint">
       <doc>The render target to terminate.</doc>

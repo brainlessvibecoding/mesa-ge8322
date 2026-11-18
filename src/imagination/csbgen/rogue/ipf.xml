@@ -147,6 +147,31 @@ SOFTWARE.
     </field>
   </struct>
 
+  <!-- FIXME: This is only available with SIMPLE_INTERNAL_PARAMETER_FORMAT_V1.
+       The layout and the names of the fields are taken from what the stock
+       driver of a GE8320 writes.
+  -->
+  <struct name="VERTEX_FORMAT_WORD_SIPF1" length="1">
+    <field name="vf_varying_vertex_bytes" start="10" end="18" type="uint"/>
+    <field name="vf_vertex_total" start="5" end="8" type="uint"/>
+  </struct>
+
+  <!-- FIXME: This is only available with SIMPLE_INTERNAL_PARAMETER_FORMAT_V1.
+       The layout and the names of the fields are taken from what the stock
+       driver of a GE8320 writes. A primitive entry has cs_prim and
+       cs_prim_base_pres set, a link to the next control stream cs_link only;
+       cs_last marks the last primitive entry of the stream.
+  -->
+  <struct name="CONTROL_STREAM_SIPF1" length="2">
+    <field name="cs_base" start="33" end="63" shift="3" type="address"/>
+    <field name="cs_prim_base_pres" start="32" end="32" type="bool"/>
+    <field name="cs_prim_mask" start="8" end="15" type="uint"/>
+    <field name="cs_index_word_total" start="5" end="7" type="uint"/>
+    <field name="cs_prim" start="3" end="3" type="bool"/>
+    <field name="cs_last" start="1" end="1" type="bool"/>
+    <field name="cs_link" start="0" end="0" type="bool"/>
+  </struct>
+
   <struct name="SCISSOR_WORD_0" length="1">
     <doc>Labelling of fields within Scissor Word 0.</doc>
     <field name="scw0_xmin" start="16" end="31" type="uint">

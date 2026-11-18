@@ -99,6 +99,14 @@ static void pvr_drm_finish_heaps(struct pvr_drm_winsys *const drm_ws)
       }
    }
 
+   if (drm_ws->fbc_heap_present) {
+      if (!pvr_winsys_helper_winsys_heap_finish(&drm_ws->fbc_heap.base)) {
+         vk_errorf(NULL,
+                   VK_ERROR_UNKNOWN,
+                   "Compressed image heap in use, can't deinit");
+      }
+   }
+
    if (!pvr_winsys_helper_winsys_heap_finish(&drm_ws->usc_heap.base))
       vk_errorf(NULL, VK_ERROR_UNKNOWN, "USC heap in use, can't deinit");
 
@@ -172,12 +180,14 @@ static VkResult pvr_drm_get_fw_info(struct pvr_drm_winsys *drm_ws,
          .pointer = (__u64)&query_fw_info
       };
 
-      result = pvr_ioctl(drm_ws->base.render_fd,
-                         DRM_IOCTL_PVR_DEV_QUERY,
-                         &args,
-                         VK_ERROR_INITIALIZATION_FAILED);
-      if (result != VK_SUCCESS)
-         return result;
+      /* Our kernel's minor versions 1 to 3 have other additions, and the
+       * query only where it was backported: without it, the oldest firmware
+       * version stands, which only keeps features off.
+       */
+      if (drmIoctl(drm_ws->base.render_fd, DRM_IOCTL_PVR_DEV_QUERY, &args)) {
+         query_fw_info.major_version = 1;
+         query_fw_info.minor_version = 0;
+      }
    }
 
    assert(PVR_FW_VERSION_VALID(query_fw_info.major_version,
@@ -402,19 +412,8 @@ pvr_drm_winsys_device_info_init(struct pvr_winsys *ws,
    struct drm_pvr_dev_query_gpu_info gpu_info = { 0 };
    struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ws);
    VkResult result;
-   int ret;
 
-   ret = pvr_device_info_init(dev_info, drm_ws->bvnc);
-   if (ret) {
-      result = vk_errorf(NULL,
-                         VK_ERROR_INCOMPATIBLE_DRIVER,
-                         "Unsupported BVNC: %u.%u.%u.%u\n",
-                         PVR_BVNC_UNPACK_B(drm_ws->bvnc),
-                         PVR_BVNC_UNPACK_V(drm_ws->bvnc),
-                         PVR_BVNC_UNPACK_N(drm_ws->bvnc),
-                         PVR_BVNC_UNPACK_C(drm_ws->bvnc));
-      goto err_out;
-   }
+   *dev_info = drm_ws->dev_info;
 
    result = pvr_drm_override_quirks(drm_ws, dev_info);
    if (result != VK_SUCCESS) {
@@ -468,6 +467,8 @@ pvr_drm_winsys_device_info_init(struct pvr_winsys *ws,
    runtime_info->max_coeffs = kmd_runtime_info.max_coeffs;
    runtime_info->cdm_max_local_mem_size_regs =
       kmd_runtime_info.cdm_max_local_mem_size_regs;
+   /* Left 0 by kernels that do not know the field. */
+   runtime_info->fbcdc_version = kmd_runtime_info.fbcdc_version;
 
    return VK_SUCCESS;
 
@@ -490,6 +491,8 @@ static void pvr_drm_winsys_get_heaps_info(struct pvr_winsys *ws,
       heaps->rgn_hdr_heap = &drm_ws->rgn_hdr_heap.base;
    else
       heaps->rgn_hdr_heap = &drm_ws->general_heap.base;
+
+   heaps->fbc_heap = drm_ws->fbc_heap_present ? &drm_ws->fbc_heap.base : NULL;
 }
 
 static const struct pvr_winsys_ops drm_winsys_ops = {
@@ -502,10 +505,14 @@ static const struct pvr_winsys_ops drm_winsys_ops = {
    .buffer_get_fd = pvr_drm_winsys_buffer_get_fd,
    .buffer_map = pvr_drm_winsys_buffer_map,
    .buffer_unmap = pvr_drm_winsys_buffer_unmap,
+   .buffer_sync = pvr_drm_winsys_buffer_sync,
    .heap_alloc = pvr_drm_winsys_heap_alloc,
+   .heap_alloc_placed = pvr_drm_winsys_heap_alloc_placed,
    .heap_free = pvr_drm_winsys_heap_free,
    .vma_map = pvr_drm_winsys_vma_map,
    .vma_unmap = pvr_drm_winsys_vma_unmap,
+   .vma_map_range = pvr_drm_winsys_vma_map_range,
+   .vma_unmap_range = pvr_drm_winsys_vma_unmap_range,
    .free_list_create = pvr_drm_winsys_free_list_create,
    .free_list_destroy = pvr_drm_winsys_free_list_destroy,
    .render_target_dataset_create = pvr_drm_render_target_dataset_create,
@@ -615,6 +622,40 @@ out:
    return result;
 }
 
+/* The kernel's window of addresses for this process's compressed images, if it
+ * gives one, as a heap of its own.
+ */
+static void pvr_drm_setup_fbc_heap(struct pvr_drm_winsys *const drm_ws)
+{
+   const struct pvr_winsys_heap *const general_heap = &drm_ws->general_heap.base;
+   struct drm_pvr_dev_query_runtime_info runtime_info = { 0 };
+   struct pvr_winsys_heap *const heap = &drm_ws->fbc_heap.base;
+
+   if (pvr_drm_get_runtime_info(drm_ws, &runtime_info) != VK_SUCCESS ||
+       !runtime_info.fbc_window_size) {
+      return;
+   }
+
+   heap->ws = &drm_ws->base;
+   heap->base_addr = PVR_DEV_ADDR(runtime_info.fbc_window_base);
+   heap->static_data_carveout_addr = heap->base_addr;
+   heap->size = runtime_info.fbc_window_size;
+   heap->static_data_carveout_size = 0;
+   heap->page_size = general_heap->page_size;
+   heap->log2_page_size = general_heap->log2_page_size;
+
+   util_vma_heap_init(&heap->vma_heap, heap->base_addr.addr, heap->size);
+   heap->vma_heap.alloc_high = false;
+   p_atomic_set(&heap->ref_count, 0);
+
+   if (pthread_mutex_init(&heap->lock, NULL)) {
+      util_vma_heap_finish(&heap->vma_heap);
+      return;
+   }
+
+   drm_ws->fbc_heap_present = true;
+}
+
 static VkResult pvr_drm_setup_heaps(struct pvr_drm_winsys *const drm_ws)
 {
    struct pvr_winsys_heap *const winsys_heaps[] = {
@@ -696,7 +737,7 @@ static VkResult pvr_drm_setup_heaps(struct pvr_drm_winsys *const drm_ws)
       const pvr_dev_addr_t base_addr = PVR_DEV_ADDR(array[i].base);
       const pvr_dev_addr_t vma_heap_begin_addr =
          PVR_DEV_ADDR_OFFSET(base_addr, static_data_descriptions[i].total_size);
-      const uint64_t vma_heap_size =
+      uint64_t vma_heap_size =
          array[i].size - static_data_descriptions[i].total_size;
 
       /* Optional heaps */
@@ -740,6 +781,16 @@ static VkResult pvr_drm_setup_heaps(struct pvr_drm_winsys *const drm_ws)
       winsys_heaps[i]->static_data_offsets =
          static_data_descriptions[i].offsets;
 
+      /* Until the fix of its page table preallocation, the kernel driver
+       * counted the tables a mapping needs by their indices in the tables
+       * above, and ran out of memory on a mapping that ends at or crosses a
+       * 1 GiB boundary. The general heap ends at one, and the memory for
+       * capture and replay is mapped from its top down
+       * (pvr_winsys_helper_heap_alloc_placed()), so its last page is left out.
+       */
+      if (i == DRM_PVR_HEAP_GENERAL)
+         vma_heap_size -= winsys_heaps[i]->page_size;
+
       util_vma_heap_init(&winsys_heaps[i]->vma_heap,
                          vma_heap_begin_addr.addr,
                          vma_heap_size);
@@ -782,6 +833,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
                                const int display_fd,
                                drmVersionPtr version,
                                const VkAllocationCallbacks *alloc,
+                               VkSystemAllocationScope alloc_scope,
                                struct pvr_winsys **const ws_out)
 {
    struct drm_pvr_ioctl_create_vm_context_args create_vm_context_args = { 0 };
@@ -792,8 +844,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    VkResult result;
    int err;
 
-   drm_ws =
-      vk_zalloc(alloc, sizeof(*drm_ws), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   drm_ws = vk_zalloc(alloc, sizeof(*drm_ws), 8, alloc_scope);
    if (!drm_ws) {
       result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto err_out;
@@ -811,9 +862,20 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    drm_ws->base.render_fd = render_fd;
    drm_ws->base.display_fd = display_fd;
    drm_ws->base.alloc = alloc;
+   drm_ws->base.alloc_scope = alloc_scope;
 
    os_get_page_size(&drm_ws->base.page_size);
    drm_ws->base.log2_page_size = util_logbase2(drm_ws->base.page_size);
+
+   /* Version 1.1 maps buffers cached on request and syncs them, 1.2 has
+    * timestamp jobs, 1.3 orders geometry jobs that read textures.
+    */
+   drm_ws->base.features.supports_cpu_cached =
+      drm_ws->drm_version >= PVR_DRM_VERSION_PACK(1, 1, 0);
+   drm_ws->base.features.supports_timestamps =
+      drm_ws->drm_version >= PVR_DRM_VERSION_PACK(1, 2, 0);
+   drm_ws->base.features.supports_texture_reads =
+      drm_ws->drm_version >= PVR_DRM_VERSION_PACK(1, 3, 0);
 
    drm_ws->base.syncobj_type = vk_drm_syncobj_get_type(render_fd);
    drm_ws->base.sync_types[0] = &drm_ws->base.syncobj_type;
@@ -835,6 +897,18 @@ VkResult pvr_drm_winsys_create(const int render_fd,
 
    drm_ws->bvnc = gpu_info.gpu_id;
 
+   err = pvr_device_info_init(&drm_ws->dev_info, drm_ws->bvnc);
+   if (err) {
+      result = vk_errorf(NULL,
+                         VK_ERROR_INCOMPATIBLE_DRIVER,
+                         "Unsupported BVNC: %u.%u.%u.%u\n",
+                         PVR_BVNC_UNPACK_B(drm_ws->bvnc),
+                         PVR_BVNC_UNPACK_V(drm_ws->bvnc),
+                         PVR_BVNC_UNPACK_N(drm_ws->bvnc),
+                         PVR_BVNC_UNPACK_C(drm_ws->bvnc));
+      goto err_util_sparse_array_finish_bo_map;
+   }
+
    result = pvr_ioctl(render_fd,
                       DRM_IOCTL_PVR_CREATE_VM_CONTEXT,
                       &create_vm_context_args,
@@ -847,6 +921,8 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    result = pvr_drm_setup_heaps(drm_ws);
    if (result != VK_SUCCESS)
       goto err_pvr_destroy_vm_context;
+
+   pvr_drm_setup_fbc_heap(drm_ws);
 
    result =
       pvr_winsys_helper_allocate_static_memory(&drm_ws->base,
@@ -861,6 +937,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
       goto err_pvr_heap_finish;
 
    result = pvr_winsys_helper_fill_static_memory(&drm_ws->base,
+                                                 &drm_ws->dev_info,
                                                  drm_ws->general_vma,
                                                  drm_ws->pds_vma,
                                                  drm_ws->usc_vma);

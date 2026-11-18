@@ -24,6 +24,9 @@ struct pvr_sampler {
    struct vk_sampler vk;
    struct pvr_sampler_descriptor descriptor;
    uint32_t border_color_table_index;
+
+   /* Whether samples take the base level of an image view alone. */
+   bool base_level_only;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_sampler,

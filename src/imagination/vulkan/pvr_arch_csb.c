@@ -95,19 +95,21 @@ pvr_csb_emit_link_unmarked(struct pvr_csb *csb, pvr_dev_addr_t addr, bool ret)
  * pages.
  *
  * \param[in] csb Control Stream Builder object to extend.
+ * \param[in] required_space Bytes the caller is about to allocate, which pick
+ *                           the size of the first segment.
  * \return true on success and false otherwise.
  */
-static bool pvr_csb_buffer_extend(struct pvr_csb *csb)
+static bool pvr_csb_buffer_extend(struct pvr_csb *csb, uint32_t required_space)
 {
    const uint8_t stream_link_space =
       PVR_DW_TO_BYTES(pvr_cmd_length(VDMCTRL_STREAM_LINK0) +
                       pvr_cmd_length(VDMCTRL_STREAM_LINK1));
    const uint8_t stream_reserved_space =
       stream_link_space + ROGUE_VDMCTRL_GUARD_SIZE_DEFAULT;
-   const uint32_t cache_line_size =
-      pvr_get_slc_cache_line_size(&csb->device->pdevice->dev_info);
+   const struct pvr_device_info *dev_info = &csb->device->pdevice->dev_info;
    size_t current_state_update_size = 0;
-   struct pvr_bo *pvr_bo;
+   struct pvr_suballoc_bo *segment;
+   uint32_t segment_size;
    VkResult result;
 
    /* Make sure extra space allocated for stream links is sufficient for both
@@ -121,22 +123,28 @@ static bool pvr_csb_buffer_extend(struct pvr_csb *csb)
    STATIC_ASSERT(ROGUE_VDMCTRL_GUARD_SIZE_DEFAULT ==
                  ROGUE_CDMCTRL_GUARD_SIZE_DEFAULT);
 
-   result = pvr_bo_alloc(csb->device,
-                         csb->device->heaps.general_heap,
-                         PVR_CMD_BUFFER_CSB_BO_SIZE,
-                         cache_line_size,
-                         PVR_BO_ALLOC_FLAG_CPU_MAPPED,
-                         &pvr_bo);
+   if (!csb->segment &&
+       required_space + stream_reserved_space <= PVR_CSB_FIRST_SEGMENT_SIZE) {
+      segment_size = PVR_CSB_FIRST_SEGMENT_SIZE;
+   } else {
+      segment_size = PVR_CSB_SEGMENT_SIZE;
+   }
+
+   result = pvr_bo_suballoc(&csb->device->suballoc_csb,
+                            segment_size,
+                            pvr_get_slc_cache_line_size(dev_info),
+                            false,
+                            &segment);
    if (result != VK_SUCCESS) {
       vk_error(csb->device, result);
       csb->status = result;
       return false;
    }
 
-   /* if this is not the first BO in csb */
-   if (csb->pvr_bo) {
+   /* if this is not the first segment in csb */
+   if (csb->segment) {
       bool zero_after_move = PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM);
-      void *new_buffer = pvr_bo->bo->map;
+      void *new_buffer = pvr_bo_suballoc_get_map_addr(segment);
 
       current_state_update_size =
          (uint8_t *)csb->next - (uint8_t *)csb->relocation_mark;
@@ -160,19 +168,19 @@ static bool pvr_csb_buffer_extend(struct pvr_csb *csb)
       csb->end = (uint8_t *)csb->end + stream_link_space;
       assert((uint8_t *)csb->next + stream_link_space <= (uint8_t *)csb->end);
 
-      pvr_csb_emit_link_unmarked(csb, pvr_bo->vma->dev_addr, false);
+      pvr_csb_emit_link_unmarked(csb, segment->dev_addr, false);
    }
 
-   csb->pvr_bo = pvr_bo;
-   csb->start = pvr_bo->bo->map;
+   csb->segment = segment;
+   csb->start = pvr_bo_suballoc_get_map_addr(segment);
 
    /* Reserve space at the end, including the default guard padding, to make
     * sure we don't run out of space when a stream link is required.
     */
-   csb->end = (uint8_t *)csb->start + pvr_bo->bo->size - stream_reserved_space;
+   csb->end = (uint8_t *)csb->start + segment_size - stream_reserved_space;
    csb->next = (uint8_t *)csb->start + current_state_update_size;
 
-   list_addtail(&pvr_bo->link, &csb->pvr_bo_list);
+   list_addtail(&segment->link, &csb->segments);
 
    return true;
 }
@@ -181,7 +189,7 @@ static bool pvr_csb_buffer_extend(struct pvr_csb *csb)
  * \brief Provides a chunk of memory from the current csb buffer. In cases where
  * the buffer is not able to fulfill the required amount of memory,
  * #pvr_csb_buffer_extend() is called to allocate a new buffer. Maximum size
- * allocable in bytes is #PVR_CMD_BUFFER_CSB_BO_SIZE - size of STREAM_LINK0
+ * allocable in bytes is #PVR_CSB_SEGMENT_SIZE - size of STREAM_LINK0
  * and STREAM_LINK1 dwords.
  *
  * \param[in] csb        Control Stream Builder object to allocate from.
@@ -197,6 +205,13 @@ void *pvr_arch_csb_alloc_dwords(struct pvr_csb *csb, uint32_t num_dwords)
       return NULL;
 
    if (csb->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
+      /* Words outside a marked state update make one of their own. */
+      if (!csb->deferred_cs_in_update) {
+         pvr_csb_deferred_update_start(csb);
+         if (csb->status != VK_SUCCESS)
+            return NULL;
+      }
+
       p = util_dynarray_grow_bytes(&csb->deferred_cs_mem, 1, required_space);
       if (!p)
          csb->status = vk_error(csb->device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -210,7 +225,7 @@ void *pvr_arch_csb_alloc_dwords(struct pvr_csb *csb, uint32_t num_dwords)
 #endif
 
    if ((uint8_t *)csb->next + required_space > (uint8_t *)csb->end) {
-      bool ret = pvr_csb_buffer_extend(csb);
+      bool ret = pvr_csb_buffer_extend(csb, required_space);
       if (!ret)
          return NULL;
    }
@@ -243,14 +258,14 @@ void *pvr_arch_csb_alloc_dwords(struct pvr_csb *csb, uint32_t num_dwords)
  */
 VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
 {
-   const uint8_t stream_reserved_space =
-      PVR_DW_TO_BYTES(pvr_cmd_length(VDMCTRL_STREAM_LINK0) +
-                      pvr_cmd_length(VDMCTRL_STREAM_LINK1)) +
-      ROGUE_VDMCTRL_GUARD_SIZE_DEFAULT;
+   const uint8_t *const start = util_dynarray_begin(&csb_src->deferred_cs_mem);
    const uint32_t size =
-      util_dynarray_num_elements(&csb_src->deferred_cs_mem, char);
-   const uint8_t *start = util_dynarray_begin(&csb_src->deferred_cs_mem);
-   void *destination;
+      util_dynarray_num_elements(&csb_src->deferred_cs_mem, uint8_t);
+   const uint32_t *const update_offsets =
+      util_dynarray_begin(&csb_src->deferred_cs_update_offsets);
+   const uint32_t update_count =
+      util_dynarray_num_elements(&csb_src->deferred_cs_update_offsets,
+                                 uint32_t);
 
    /* Only deferred control stream supported as src. */
    assert(csb_src->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED);
@@ -258,24 +273,35 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
    /* Only graphics control stream supported as dst. */
    assert(csb_dst->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS);
 
-   if (size >= (PVR_CMD_BUFFER_CSB_BO_SIZE - stream_reserved_space)) {
-      /* TODO: For now we don't support deferred streams bigger than one csb
-       * buffer object size.
-       *
-       * While adding support for this make sure to not break the words/dwords
-       * over two csb buffers.
-       */
-      pvr_finishme("Add support to copy streams bigger than one csb buffer");
-      assert(!"CSB source buffer too large to do a full copy");
-   }
+   assert(!update_count || update_offsets[0] == 0);
 
-   destination = pvr_arch_csb_alloc_dwords(csb_dst, size);
-   if (!destination) {
-      assert(csb_dst->status != VK_SUCCESS);
-      return csb_dst->status;
-   }
+   /* A state update at a time: where the stream does not fit in the
+    * destination bo, the copy links on to a new one between state updates.
+    */
+   for (uint32_t i = 0; i < update_count; i++) {
+      const uint32_t update_end =
+         i + 1 < update_count ? update_offsets[i + 1] : size;
+      const uint32_t update_size = update_end - update_offsets[i];
+      void *destination;
 
-   memcpy(destination, start, size);
+      if (!update_size)
+         continue;
+
+      pvr_csb_set_relocation_mark(csb_dst);
+
+      /* The deferred stream is made of whole dwords. */
+      destination =
+         pvr_arch_csb_alloc_dwords(csb_dst, update_size / sizeof(uint32_t));
+      if (!destination) {
+         assert(csb_dst->status != VK_SUCCESS);
+         pvr_csb_clear_relocation_mark(csb_dst);
+         return csb_dst->status;
+      }
+
+      memcpy(destination, start + update_offsets[i], update_size);
+
+      pvr_csb_clear_relocation_mark(csb_dst);
+   }
 
    return VK_SUCCESS;
 }

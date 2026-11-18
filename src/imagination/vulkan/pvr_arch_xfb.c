@@ -416,7 +416,8 @@ static VkResult pvr_xfb_end(struct pvr_cmd_buffer *cmd_buffer)
        state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
       pvr_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
                                                    PVR_PIPELINE_STAGE_GEOM_BIT,
-                                                   PVR_PIPELINE_STAGE_GEOM_BIT);
+                                                   PVR_PIPELINE_STAGE_GEOM_BIT,
+                                                   false);
    }
 
 out:
@@ -441,7 +442,7 @@ static VkResult pvr_pds_xfb_ptemp_buffer_init(
 
    uint64_t *ptemp_values = vk_zalloc(&device->vk.alloc,
                                       sizeof(*ptemp_values) * ptemp_count,
-                                      16,
+                                      alignof(uint64_t),
                                       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!ptemp_values)
       return VK_ERROR_OUT_OF_HOST_MEMORY;

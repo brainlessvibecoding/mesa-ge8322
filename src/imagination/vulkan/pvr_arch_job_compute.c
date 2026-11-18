@@ -36,6 +36,7 @@
 #include "pvr_job_compute.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
+#include "pvr_query.h"
 #include "pvr_types.h"
 #include "pvr_winsys.h"
 #include "util/macros.h"
@@ -180,14 +181,26 @@ static void pvr_submit_info_ext_stream_init(
 }
 
 static void
-pvr_submit_info_flags_init(const struct pvr_device_info *const dev_info,
+pvr_submit_info_flags_init(const struct pvr_device *const device,
                            const struct pvr_sub_cmd_compute *const sub_cmd,
                            struct pvr_winsys_compute_submit_flags *flags)
 {
+   const struct pvr_device_info *const dev_info = &device->pdevice->dev_info;
+   const bool texture_reads =
+      sub_cmd->uses_smp_reads && device->ws->features.supports_texture_reads;
+
+   /* While a compute job reads through the TPU beside a job of another data
+    * master, the TPU returns some texels of either wrong (seen on GE8322).
+    * The kernel keeps such a job from overlapping others where the GPU needs
+    * it; without the kernel's flag, every such job does.
+    */
    *flags = (struct pvr_winsys_compute_submit_flags){
-      .prevent_all_overlap = sub_cmd->uses_barrier,
+      .prevent_all_overlap =
+         sub_cmd->uses_barrier ||
+         (sub_cmd->uses_smp_reads && !texture_reads),
       .use_single_core = PVR_HAS_FEATURE(dev_info, gpu_multicore_support) &&
                          sub_cmd->uses_atomic_ops,
+      .texture_reads = texture_reads,
    };
 }
 
@@ -198,7 +211,6 @@ static void pvr_compute_job_ws_submit_info_init(
    struct pvr_winsys_compute_submit_info *submit_info)
 {
    const struct pvr_device *const device = ctx->device;
-   const struct pvr_device_info *const dev_info = &device->pdevice->dev_info;
 
    memset(submit_info, 0, sizeof(*submit_info));
 
@@ -209,7 +221,34 @@ static void pvr_compute_job_ws_submit_info_init(
 
    pvr_submit_info_stream_init(ctx, sub_cmd, submit_info);
    pvr_submit_info_ext_stream_init(ctx, submit_info);
-   pvr_submit_info_flags_init(dev_info, sub_cmd, &submit_info->flags);
+   pvr_submit_info_flags_init(device, sub_cmd, &submit_info->flags);
+}
+
+/* A query sub command that writes a timestamp runs no program. */
+static VkResult pvr_timestamp_job_submit(struct pvr_compute_ctx *ctx,
+                                         struct pvr_sub_cmd_compute *sub_cmd,
+                                         struct vk_sync *wait,
+                                         struct vk_sync *signal_sync)
+{
+   const struct pvr_query_pool *pool = sub_cmd->timestamp_pool;
+   struct pvr_device *device = ctx->device;
+   struct pvr_winsys_compute_submit_info submit_info = {
+      .frame_num = device->global_queue_present_count,
+      .job_num = device->global_cmd_buffer_submit_count,
+      .wait = wait,
+      .flags.timestamp = true,
+      .timestamp = {
+         .bo = pool->timestamp_bo->bo,
+         .offset = sub_cmd->timestamp_query * sizeof(uint64_t),
+         .available_offset = pool->query_count * sizeof(uint64_t) +
+                             sub_cmd->timestamp_query * sizeof(uint32_t),
+      },
+   };
+
+   return device->ws->ops->compute_submit(ctx->ws_ctx,
+                                          &submit_info,
+                                          &device->pdevice->dev_info,
+                                          signal_sync);
 }
 
 VkResult pvr_arch_compute_job_submit(struct pvr_compute_ctx *ctx,
@@ -219,6 +258,9 @@ VkResult pvr_arch_compute_job_submit(struct pvr_compute_ctx *ctx,
 {
    struct pvr_winsys_compute_submit_info submit_info;
    struct pvr_device *device = ctx->device;
+
+   if (sub_cmd->timestamp_pool)
+      return pvr_timestamp_job_submit(ctx, sub_cmd, wait, signal_sync);
 
    pvr_compute_job_ws_submit_info_init(ctx, sub_cmd, wait, &submit_info);
 

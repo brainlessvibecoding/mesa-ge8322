@@ -32,6 +32,7 @@ VkResult pvr_drm_winsys_create(int render_fd,
                                int display_fd,
                                drmVersionPtr version,
                                const VkAllocationCallbacks *alloc,
+                               VkSystemAllocationScope alloc_scope,
                                struct pvr_winsys **ws_out);
 
 #endif /* PVR_DRM_PUBLIC_H */

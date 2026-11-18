@@ -156,6 +156,108 @@ static inline bool xfer_op_mods(pco_instr *dest, pco_instr *src)
 }
 
 /**
+ * \brief Returns whether a source of an instruction can take the modifiers of
+ * a reference.
+ *
+ * \param[in] instr PCO instr.
+ * \param[in] src_index Source index.
+ * \param[in] ref Reference.
+ * \return True if the source can take the modifiers.
+ */
+static bool
+src_takes_mods(const pco_instr *instr, unsigned src_index, pco_ref ref)
+{
+   if (ref.oneminus || ref.clamp || ref.elem)
+      return false;
+   if (ref.flr && !pco_instr_src_has_flr(instr, src_index))
+      return false;
+   if (ref.abs && !pco_instr_src_has_abs(instr, src_index))
+      return false;
+   if (ref.neg && !pco_instr_src_has_neg(instr, src_index))
+      return false;
+
+   return true;
+}
+
+/**
+ * \brief Try to legalize the first two sources of fadd, fmul and fmad by
+ * swapping them, as they commute, instead of copying one.
+ *
+ * \param[in,out] instr PCO instr.
+ * \param[in] info PCO op info.
+ * \return True if progress was made.
+ */
+static bool try_legalize_by_swapping_srcs(pco_instr *instr,
+                                          const struct pco_op_info *info)
+{
+   if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL &&
+       instr->op != PCO_OP_FMAD) {
+      return false;
+   }
+
+   enum pco_io mapped_src0 = PCO_IO_S0 + info->src_intrn_map[0] - 1;
+   enum pco_io mapped_src1 = PCO_IO_S0 + info->src_intrn_map[1] - 1;
+   pco_ref src0 = instr->src[0];
+   pco_ref src1 = instr->src[1];
+
+   if (ref_src_map_valid(src0, mapped_src0, NULL) &&
+       ref_src_map_valid(src1, mapped_src1, NULL)) {
+      return false;
+   }
+
+   if (!ref_src_map_valid(src1, mapped_src0, NULL) ||
+       !ref_src_map_valid(src0, mapped_src1, NULL)) {
+      return false;
+   }
+
+   if (!src_takes_mods(instr, 0, src1) || !src_takes_mods(instr, 1, src0))
+      return false;
+
+   instr->src[0] = src1;
+   instr->src[1] = src0;
+
+   return true;
+}
+
+/**
+ * \brief Try to legalize an fadd whose second source cannot be read through
+ * S1 as an fmad, a * 1.0 + b, which reads it through S2 instead.
+ *
+ * \param[in,out] instr PCO instr, replaced by the fmad.
+ * \return True if progress was made.
+ */
+static bool try_legalize_fadd_as_fmad(pco_instr **instr)
+{
+   pco_instr *fadd = *instr;
+   if (fadd->op != PCO_OP_FADD)
+      return false;
+
+   pco_ref src0 = fadd->src[0];
+   pco_ref src1 = fadd->src[1];
+
+   if (ref_src_map_valid(src1, PCO_IO_S1, NULL) ||
+       !ref_src_map_valid(src0, PCO_IO_S0, NULL) ||
+       !ref_src_map_valid(src1, PCO_IO_S2, NULL)) {
+      return false;
+   }
+
+   pco_builder b =
+      pco_builder_create(fadd->parent_func, pco_cursor_before_instr(fadd));
+   pco_instr *fmad = pco_fmad(&b, fadd->dest[0], src0, pco_fone, src1);
+
+   if (!src_takes_mods(fmad, 0, src0) || !src_takes_mods(fmad, 2, src1)) {
+      pco_instr_delete(fmad);
+      return false;
+   }
+
+   xfer_op_mods(fmad, fadd);
+   pco_instr_delete(fadd);
+   *instr = fmad;
+
+   return true;
+}
+
+/**
  * \brief Legalize fence pseudo instruction.
  *
  * \param[in,out] instr PCO instr.
@@ -240,6 +342,53 @@ static bool legalize_mov_offset(pco_instr *instr)
 }
 
 /**
+ * \brief Legalize vec_extract pseudo-instruction.
+ *
+ * The index is not negative; the upper clamp goes straight into the index
+ * register that the read uses.
+ *
+ * \param[in,out] instr PCO instr.
+ * \return True if progress was made.
+ */
+static bool legalize_vec_extract(pco_instr *instr)
+{
+   pco_builder b =
+      pco_builder_create(instr->parent_func, pco_cursor_before_instr(instr));
+
+   pco_ref dest = instr->dest[0];
+   pco_ref vec = instr->src[0];
+   pco_ref index = instr->src[1];
+
+   assert(pco_ref_get_reg_index(vec) <= ROGUE_MAX_REG_OFFSET);
+
+   enum pco_exec_cnd exec_cnd = pco_instr_get_exec_cnd(instr);
+
+   unsigned idx_reg_num = 0;
+   pco_ref idx_reg =
+      pco_ref_hwreg_idx(idx_reg_num, idx_reg_num, PCO_REG_CLASS_INDEX);
+
+   pco_ref last =
+      pco_ref_hwreg(pco_ref_get_chans(vec) - 1, PCO_REG_CLASS_CONST);
+   pco_min(&b,
+           idx_reg,
+           index,
+           last,
+           .tst_type_main = PCO_TST_TYPE_MAIN_S32,
+           .exec_cnd = exec_cnd);
+
+   vec = pco_ref_chans(vec, 1);
+   vec = pco_ref_hwreg_idx_from(idx_reg_num, vec);
+
+   pco_instr *mbyp = pco_mbyp(&b, dest, vec, .exec_cnd = exec_cnd);
+
+   xfer_op_mods(mbyp, instr);
+
+   pco_instr_delete(instr);
+
+   return true;
+}
+
+/**
  * \brief Legalize dynamic index pseudo-instruction.
  *
  * \param[in,out] instr PCO instr.
@@ -275,7 +424,11 @@ static bool legalize_dynidx(pco_instr *instr)
    pco_ref idx_reg =
       pco_ref_hwreg_idx(idx_reg_num, idx_reg_num, PCO_REG_CLASS_INDEX);
 
-   if (src0_base <= ROGUE_MAX_REG_OFFSET && src1_base <= ROGUE_MAX_REG_OFFSET) {
+   /* The last of the parts of four copied below starts this far in. */
+   unsigned last_part = rpt > 1 ? ROUND_DOWN_TO(rpt - 1, 4) : 0;
+
+   if (src0_base + last_part <= ROGUE_MAX_REG_OFFSET &&
+       src1_base <= ROGUE_MAX_REG_OFFSET) {
       pco_imul32(&b,
                  idx_reg,
                  elem,
@@ -317,11 +470,18 @@ static bool legalize_dynidx(pco_instr *instr)
                 src1,
                 .exec_cnd = pco_instr_get_exec_cnd(instr));
    } else {
-      pco_mbyp(&b,
-               dest0,
-               src0,
-               .exec_cnd = pco_instr_get_exec_cnd(instr),
-               .rpt = rpt);
+      /* An mbyp repeats up to four times, and the metadata of an image takes
+       * more words.
+       */
+      for (unsigned c = 0; c < rpt; c += 4) {
+         unsigned part_rpt = MIN2(rpt - c, 4);
+
+         pco_mbyp(&b,
+                  pco_ref_chans(pco_ref_offset(dest0, c), part_rpt),
+                  pco_ref_chans(pco_ref_offset(src0, c), part_rpt),
+                  .exec_cnd = pco_instr_get_exec_cnd(instr),
+                  .rpt = part_rpt);
+      }
    }
 
    pco_instr_delete(instr);
@@ -630,6 +790,9 @@ static bool legalize_pseudo_post_ra(pco_instr *instr)
    case PCO_OP_MOV_OFFSET:
       return legalize_mov_offset(instr);
 
+   case PCO_OP_VEC_EXTRACT:
+      return legalize_vec_extract(instr);
+
    case PCO_OP_DYNIDX:
       return legalize_dynidx(instr);
 
@@ -785,6 +948,7 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
    case PCO_OP_SMP_DYNIDX:
    case PCO_OP_SMP_WRT_DYNIDX:
    case PCO_OP_MOV_OFFSET:
+   case PCO_OP_VEC_EXTRACT:
    case PCO_OP_OP_ATOMIC_OFFSET:
       return false;
 
@@ -797,7 +961,6 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
 
    enum pco_reg_class hwreg_class = ~0;
    unsigned min_large_offset = ~0;
-   ASSERTED unsigned max_large_offset = 0;
 
    /* Check dests. */
    pco_foreach_instr_dest_hwreg (pdest, instr) {
@@ -809,7 +972,6 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
       hwreg_class = pco_ref_get_reg_class(*pdest);
 
       min_large_offset = MIN2(min_large_offset, pco_ref_get_reg_index(*pdest));
-      max_large_offset = MAX2(max_large_offset, pco_ref_get_reg_index(*pdest));
    }
 
    /* Check srcs. */
@@ -822,31 +984,54 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
       hwreg_class = pco_ref_get_reg_class(*psrc);
 
       min_large_offset = MIN2(min_large_offset, pco_ref_get_reg_index(*psrc));
-      max_large_offset = MAX2(max_large_offset, pco_ref_get_reg_index(*psrc));
    }
 
    if (!large_hwreg_count)
       return false;
 
-   /* We'd need more than one indexed register to support this. */
-   assert((max_large_offset - min_large_offset) <= ROGUE_MAX_REG_OFFSET);
+   /* The large registers within reach of the lowest one go through the first
+    * index register, the rest through the second; more than two such groups
+    * would need a third.
+    */
+   unsigned group_base[2] = { min_large_offset, ~0u };
+   unsigned group[_PCO_OP_MAX_SRCS + _PCO_OP_MAX_DESTS];
+
+   for (unsigned u = 0; u < large_hwreg_count; ++u) {
+      unsigned index = pco_ref_get_reg_index(*large_hwregs[u]);
+
+      group[u] = index - group_base[0] > ROGUE_MAX_REG_OFFSET;
+      if (group[u])
+         group_base[1] = MIN2(group_base[1], index);
+   }
+
+   ASSERTED unsigned group_max[2] = { 0, 0 };
+   for (unsigned u = 0; u < large_hwreg_count; ++u) {
+      group_max[group[u]] =
+         MAX2(group_max[group[u]], pco_ref_get_reg_index(*large_hwregs[u]));
+   }
+   assert(group_base[1] == ~0u ||
+          group_max[1] - group_base[1] <= ROGUE_MAX_REG_OFFSET);
 
    pco_builder b =
       pco_builder_create(instr->parent_func, pco_cursor_before_instr(instr));
 
-   unsigned idx_reg_num = 0;
-   pco_ref idx_reg =
-      pco_ref_hwreg_idx(idx_reg_num, idx_reg_num, PCO_REG_CLASS_INDEX);
+   for (unsigned idx_reg_num = 0; idx_reg_num < 2; ++idx_reg_num) {
+      if (group_base[idx_reg_num] == ~0u)
+         continue;
 
-   pco_ref imm = pco_ref_imm32(min_large_offset);
-   pco_movi32(&b, idx_reg, imm, .exec_cnd = pco_instr_get_exec_cnd(instr));
+      pco_ref idx_reg =
+         pco_ref_hwreg_idx(idx_reg_num, idx_reg_num, PCO_REG_CLASS_INDEX);
+      pco_ref imm = pco_ref_imm32(group_base[idx_reg_num]);
+      pco_movi32(&b, idx_reg, imm, .exec_cnd = pco_instr_get_exec_cnd(instr));
+   }
 
    /* Remap the offset for each large hwreg and replace it with the indexed
-    * register.
+    * register of its group.
     */
    for (unsigned u = 0; u < large_hwreg_count; ++u) {
-      *large_hwregs[u] = pco_ref_offset(*large_hwregs[u], -min_large_offset);
-      *large_hwregs[u] = pco_ref_hwreg_idx_from(idx_reg_num, *large_hwregs[u]);
+      *large_hwregs[u] =
+         pco_ref_offset(*large_hwregs[u], -(int)group_base[group[u]]);
+      *large_hwregs[u] = pco_ref_hwreg_idx_from(group[u], *large_hwregs[u]);
    }
 
    return true;
@@ -981,10 +1166,17 @@ bool pco_pre_ra_legalize(pco_shader *shader)
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_instr_in_func_safe (instr, func) {
          info = &pco_op_info[instr->op];
-         if (info->type != PCO_OP_TYPE_PSEUDO)
+         if (info->type != PCO_OP_TYPE_PSEUDO) {
+            if (try_legalize_by_swapping_srcs(instr, info) ||
+                try_legalize_fadd_as_fmad(&instr)) {
+               info = &pco_op_info[instr->op];
+               progress = true;
+            }
+
             progress |= try_legalize_src_mappings(instr, info);
-         else
+         } else {
             progress |= legalize_pseudo(instr, true);
+         }
       }
    }
 

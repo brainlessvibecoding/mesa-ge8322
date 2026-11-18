@@ -49,13 +49,11 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
       PCO_PASS(progress, shader, pco_dce);
    } while (progress);
 
-   /* TODO: schedule after RA instead as e.g. vecs may no longer be the first
-    * time a drc result is used.
-    */
    PCO_PASS(_, shader, pco_schedule);
    PCO_PASS(_, shader, pco_pre_ra_legalize);
    PCO_PASS(_, shader, pco_ra);
    PCO_PASS(_, shader, pco_post_ra_legalize);
+   PCO_PASS(_, shader, pco_schedule_waits);
    PCO_PASS(_, shader, pco_end);
    PCO_PASS(_, shader, pco_group_instrs);
 

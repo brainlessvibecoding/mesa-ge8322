@@ -2187,10 +2187,8 @@ static int
 wsi_display_wait_for_event(struct wsi_display *wsi,
                            uint64_t timeout_ns)
 {
-   int ret = wsi_display_start_wait_thread(wsi);
-
-   if (ret)
-      return ret;
+   if (wsi_display_start_wait_thread(wsi))
+      return thrd_error;
 
    return cond_timedwait_ns(&wsi->wait_cond, &wsi->wait_mutex, timeout_ns);
 }

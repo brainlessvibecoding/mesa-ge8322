@@ -2383,10 +2383,11 @@ void pvr_csb_dump(const struct pvr_csb *const csb,
                   const uint32_t frame_num,
                   const uint32_t job_num)
 {
-   const uint32_t nr_bos = list_length(&csb->pvr_bo_list);
+   const uint32_t nr_segments = list_length(&csb->segments);
    struct pvr_device *const device = csb->device;
+   const struct pvr_suballoc_bo *first_segment;
 
-   struct pvr_dump_bo_ctx first_bo_ctx;
+   struct pvr_dump_buffer_ctx first_segment_ctx;
    struct pvr_dump_ctx root_ctx;
 
    pvr_bo_store_dump(device);
@@ -2401,36 +2402,43 @@ void pvr_csb_dump(const struct pvr_csb *const csb,
                        csb->stream_type,
                        pvr_cmd_stream_type_to_str);
 
-   if (nr_bos <= 1) {
-      pvr_dump_field_u32(&root_ctx, "Nr of BOs", nr_bos);
+   if (nr_segments <= 1) {
+      pvr_dump_field_u32(&root_ctx, "Nr of segments", nr_segments);
    } else {
       /* TODO: Implement multi-buffer dumping. */
       pvr_dump_field_computed(&root_ctx,
-                              "Nr of BOs",
+                              "Nr of segments",
                               "%" PRIu32,
-                              "only the first buffer will be dumped",
-                              nr_bos);
+                              "only the first segment will be dumped",
+                              nr_segments);
    }
 
-   if (nr_bos == 0)
+   if (nr_segments == 0)
       goto end_dump;
 
-   pvr_dump_mark_section(&root_ctx, "Buffer objects");
-   pvr_bo_list_dump(&root_ctx, &csb->pvr_bo_list, nr_bos);
+   pvr_dump_mark_section(&root_ctx, "Segments");
+   list_for_each_entry (struct pvr_suballoc_bo, segment, &csb->segments, link) {
+      pvr_dump_println(&root_ctx,
+                       PVR_DEV_ADDR_FMT " %" PRIu32 " bytes",
+                       segment->dev_addr.addr,
+                       segment->size);
+   }
 
-   if (!pvr_dump_bo_ctx_push(
-          &first_bo_ctx,
-          &root_ctx,
-          device,
-          list_first_entry(&csb->pvr_bo_list, struct pvr_bo, link))) {
+   /* Segments are suballocated from buffer objects mapped for the CPU. */
+   first_segment =
+      list_first_entry(&csb->segments, struct pvr_suballoc_bo, link);
+   if (!pvr_dump_buffer_ctx_push(&first_segment_ctx,
+                                 &root_ctx,
+                                 pvr_bo_suballoc_get_map_addr(first_segment),
+                                 first_segment->size)) {
       pvr_dump_mark_section(&root_ctx, "First buffer");
       pvr_dump_println(&root_ctx, "<unable to read buffer>");
       goto end_dump;
    }
 
-   dump_first_buffer(&first_bo_ctx.base, csb->stream_type, device);
+   dump_first_buffer(&first_segment_ctx, csb->stream_type, device);
 
-   pvr_dump_bo_ctx_pop(&first_bo_ctx);
+   pvr_dump_buffer_ctx_pop(&first_segment_ctx);
 
 end_dump:
    pvr_dump_end(&root_ctx);

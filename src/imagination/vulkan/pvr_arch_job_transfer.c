@@ -162,7 +162,21 @@ struct pvr_transfer_3d_state {
    enum pvr_filter filter[PVR_TRANSFER_MAX_SOURCES];
    bool custom_filter;
 
+   /* The rectangles of the clip blit's sources cover its whole scissor, so it
+    * needs no background.
+    */
+   bool sources_cover_scissor;
+
    enum pvr_paired_tiles pair_tiles;
+};
+
+/* Transfers of a sub command joined into one job, and room for the checks of
+ * whether a transfer can join others. The context keeps one, as it keeps the
+ * prepares.
+ */
+struct pvr_transfer_join {
+   struct pvr_transfer_cmd cmd;
+   struct pvr_transfer_custom_mapping custom_mapping;
 };
 
 struct pvr_transfer_prep_data {
@@ -840,6 +854,7 @@ pvr_pbe_setup_codegen_defaults(const struct pvr_device_info *dev_info,
    surface_params->z_only_render = false;
    surface_params->depth = dst->depth;
    surface_params->down_scale = state->down_scale;
+   surface_params->fbc = dst->fbc;
 
    if (surface_params->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)
       render_params->slice = (uint32_t)MAX2(dst->z_position, 0.0f);
@@ -1064,7 +1079,9 @@ static void pvr_pbe_setup_swizzle(const struct pvr_transfer_cmd *transfer_cmd,
          if (color_fill &&
              (dst->vk_format == VK_FORMAT_B8G8R8A8_UNORM ||
               dst->vk_format == VK_FORMAT_R8G8B8A8_UNORM ||
-              dst->vk_format == VK_FORMAT_A8B8G8R8_UNORM_PACK32)) {
+              dst->vk_format == VK_FORMAT_A8B8G8R8_UNORM_PACK32 ||
+              dst->vk_format == VK_FORMAT_R8G8B8_UNORM ||
+              dst->vk_format == VK_FORMAT_B8G8R8_UNORM)) {
             surf_params->source_format =
                ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL;
          } else if (state->shader_props.layer_props.pbe_format ==
@@ -1480,6 +1497,54 @@ pvr_int_pbe_pixel_changes_dst_rate(const struct pvr_device_info *dev_info,
 }
 
 /**
+ * How the shader of a blit gets the coordinates of a pixel in a source from
+ * its position: as they are, or scaled and offset by the floats that
+ * pvr_dma_texture_floats() loads.
+ */
+static enum pvr_int_coord_set_floats
+pvr_uv_floats(const struct pvr_device_info *dev_info,
+              const struct pvr_transfer_cmd *transfer_cmd,
+              uint32_t source,
+              const struct pvr_transfer_3d_state *state)
+{
+   const struct pvr_tq_layer_properties *layer =
+      &state->shader_props.layer_props;
+   const struct pvr_rect_mapping *mapping =
+      &transfer_cmd->sources[source].mappings[0U];
+   const VkRect2D *src_rect = &mapping->src_rect;
+   const VkRect2D *dst_rect = &mapping->dst_rect;
+   int32_t dst_x1 = dst_rect->offset.x + dst_rect->extent.width;
+   int32_t dst_y1 = dst_rect->offset.y + dst_rect->extent.height;
+   int32_t src_x1 = src_rect->offset.x + src_rect->extent.width;
+   int32_t src_y1 = src_rect->offset.y + src_rect->extent.height;
+   enum pvr_int_coord_set_floats floats;
+
+   assert(source < transfer_cmd->source_count);
+
+   if (state->filter[source] > PVR_FILTER_POINT) {
+      floats = PVR_INT_COORD_SET_FLOATS_4;
+   } else if (src_rect->extent.width == 0U || src_rect->extent.height == 0U) {
+      floats = PVR_INT_COORD_SET_FLOATS_0;
+   } else if ((src_rect->offset.x * dst_x1 != src_x1 * dst_rect->offset.x) ||
+              (src_rect->offset.y * dst_y1 != src_y1 * dst_rect->offset.y) ||
+              (src_rect->extent.width != dst_rect->extent.width) ||
+              (src_rect->extent.height != dst_rect->extent.height) ||
+              mapping->flip_x || mapping->flip_y) {
+      floats = PVR_INT_COORD_SET_FLOATS_4;
+   } else {
+      floats = PVR_INT_COORD_SET_FLOATS_0;
+   }
+
+   /* We have to adjust the rate. */
+   if (floats != PVR_INT_COORD_SET_FLOATS_0 &&
+       pvr_int_pbe_pixel_changes_dst_rate(dev_info, layer->pbe_format)) {
+      floats = PVR_INT_COORD_SET_FLOATS_6;
+   }
+
+   return floats;
+}
+
+/**
  * Number of DWORDs from the unified store that floating texture coefficients
  * take up.
  */
@@ -1506,43 +1571,9 @@ static void pvr_uv_space(const struct pvr_device_info *dev_info,
       state->empty_dst = false;
 
       if (transfer_cmd->source_count > 0) {
-         struct pvr_tq_layer_properties *layer =
-            &state->shader_props.layer_props;
-
-         const VkRect2D *src_rect =
-            &transfer_cmd->sources[0U].mappings[0U].src_rect;
-         const VkRect2D *dst_rect =
-            &transfer_cmd->sources[0U].mappings[0U].dst_rect;
-         int32_t dst_x1 = dst_rect->offset.x + dst_rect->extent.width;
-         int32_t dst_y1 = dst_rect->offset.y + dst_rect->extent.height;
-         int32_t src_x1 = src_rect->offset.x + src_rect->extent.width;
-         int32_t src_y1 = src_rect->offset.y + src_rect->extent.height;
-
          assert(transfer_cmd->source_count == 1);
-
-         if (state->filter[0U] > PVR_FILTER_POINT) {
-            layer->layer_floats = PVR_INT_COORD_SET_FLOATS_4;
-         } else if (src_rect->extent.width == 0U ||
-                    src_rect->extent.height == 0U) {
-            layer->layer_floats = PVR_INT_COORD_SET_FLOATS_0;
-         } else if ((src_rect->offset.x * dst_x1 !=
-                     src_x1 * dst_rect->offset.x) ||
-                    (src_rect->offset.y * dst_y1 !=
-                     src_y1 * dst_rect->offset.y) ||
-                    (src_rect->extent.width != dst_rect->extent.width) ||
-                    (src_rect->extent.height != dst_rect->extent.height) ||
-                    transfer_cmd->sources[0U].mappings[0U].flip_x ||
-                    transfer_cmd->sources[0U].mappings[0U].flip_y) {
-            layer->layer_floats = PVR_INT_COORD_SET_FLOATS_4;
-         } else {
-            layer->layer_floats = PVR_INT_COORD_SET_FLOATS_0;
-         }
-
-         /* We have to adjust the rate. */
-         if (layer->layer_floats != PVR_INT_COORD_SET_FLOATS_0 &&
-             pvr_int_pbe_pixel_changes_dst_rate(dev_info, layer->pbe_format)) {
-            layer->layer_floats = PVR_INT_COORD_SET_FLOATS_6;
-         }
+         state->shader_props.layer_props.layer_floats =
+            pvr_uv_floats(dev_info, transfer_cmd, 0U, state);
       }
    }
 }
@@ -1650,7 +1681,7 @@ static inline VkResult pvr_image_state_set_codegen_defaults(
       break;
    }
 
-   info.flags = 0U;
+   info.flags = surface->fbc ? PVR_TEXFLAGS_FBC : 0U;
    info.base_level = 0U;
    info.mip_levels = 1U;
    info.mipmaps_present = false;
@@ -1890,9 +1921,22 @@ static inline uint32_t pvr_dynamic_const_reg_advance(
    return offset + state->dynamic_const_reg_ptr++;
 }
 
+/* Whether the transfer's positions are at the pixel corner, half a pixel short
+ * of its centre: a single-sampled destination on cores that sample there. A
+ * multisampled one has its samples at their own positions.
+ */
+static bool
+pvr_tq_corner_sample_pos(const struct pvr_device_info *dev_info,
+                         const struct pvr_transfer_cmd *transfer_cmd)
+{
+   return PVR_HAS_FEATURE(dev_info, tq_corner_sample_pos) &&
+          transfer_cmd->dst.sample_count <= 1;
+}
+
 /** Scales coefficients for sampling. (non normalized). */
 static inline void
 pvr_dma_texture_floats(const struct pvr_transfer_cmd *transfer_cmd,
+                       uint32_t source,
                        struct pvr_transfer_3d_state *state,
                        const struct pvr_tq_frag_sh_reg_layout *sh_reg_layout,
                        uint32_t *mem_ptr)
@@ -1900,8 +1944,10 @@ pvr_dma_texture_floats(const struct pvr_transfer_cmd *transfer_cmd,
 {
    if (transfer_cmd->source_count > 0) {
       struct pvr_tq_layer_properties *layer = &state->shader_props.layer_props;
+      const struct pvr_device_info *dev_info =
+         &transfer_cmd->cmd_buffer->device->pdevice->dev_info;
       const struct pvr_rect_mapping *mapping =
-         &transfer_cmd->sources[0].mappings[0U];
+         &transfer_cmd->sources[source].mappings[0U];
       VkRect2D src_rect = mapping->src_rect;
       VkRect2D dst_rect = mapping->dst_rect;
 
@@ -1942,11 +1988,18 @@ pvr_dma_texture_floats(const struct pvr_transfer_cmd *transfer_cmd,
                : src_rect.offset.y * dst_y - src_y * dst_rect.offset.y;
 
          for (uint32_t i = 0U; i < 2U; i++) {
+            /* Where the hardware samples at the pixel corner, the position
+             * is half a pixel short of the centre the mapping is for.
+             */
+            const float corner =
+               pvr_tq_corner_sample_pos(dev_info, transfer_cmd) ? 0.5f : 0.0f;
+
             tmp = (float)(nums[i]) / (float)(denom[i]);
             mem_ptr[pvr_dynamic_const_reg_advance(sh_reg_layout, state)] =
                fui(tmp);
 
-            tmp = ((float)(consts[i]) + (i == 1U ? offset : 0.0f)) /
+            tmp = ((float)(consts[i]) + corner * (float)(nums[i]) +
+                   (i == 1U ? offset : 0.0f)) /
                   (float)(denom[i]);
             mem_ptr[pvr_dynamic_const_reg_advance(sh_reg_layout, state)] =
                fui(tmp);
@@ -2527,9 +2580,9 @@ static VkResult pvr_pack_clear_color(VkFormat format,
    case ROGUE_PBESTATE_PACKMODE_S8S8S8:
    case ROGUE_PBESTATE_PACKMODE_B6G5SR5S:
       if (pbe_norm) {
-         pkd_color[0] = pvr_float_to_sfixed(color[0].f, 8) & 0xFFU;
-         pkd_color[0] |= (pvr_float_to_sfixed(color[1].f, 8) & 0xFFU) << 8;
-         pkd_color[0] |= (pvr_float_to_sfixed(color[2].f, 8) & 0xFFU) << 16;
+         pkd_color[0] = (uint32_t)pvr_float_to_f16(color[0].f, false);
+         pkd_color[0] |= (uint32_t)pvr_float_to_f16(color[1].f, false) << 16;
+         pkd_color[1] = (uint32_t)pvr_float_to_f16(color[2].f, false);
       } else {
          pkd_color[0] = color[0].ui & 0xFFU;
          pkd_color[0] |= (color[1].ui & 0xFFU) << 8;
@@ -2968,7 +3021,7 @@ static VkResult pvr_3d_copy_blit_core(struct pvr_transfer_ctx *ctx,
       if (result != VK_SUCCESS)
          return result;
 
-      pvr_dma_texture_floats(transfer_cmd, state, sh_reg_layout, dma_space);
+      pvr_dma_texture_floats(transfer_cmd, 0U, state, sh_reg_layout, dma_space);
 
       if (transfer_cmd->sources[0].surface.mem_layout ==
           PVR_MEMLAYOUT_3DTWIDDLED) {
@@ -3158,9 +3211,10 @@ pvr_pds_coeff_task(struct pvr_transfer_ctx *ctx,
 #define Z 2U
 
 static void pvr_tsp_floats(const struct pvr_device_info *dev_info,
-                           VkRect2D *rect,
+                           const struct pvr_rect_mapping *mapping,
                            const float recips[3U],
                            bool custom_filter,
+                           bool corner_sample_pos,
                            bool z_present,
                            float z_value,
                            struct pvr_transfer_3d_iteration *layer)
@@ -3171,6 +3225,7 @@ static void pvr_tsp_floats(const struct pvr_device_info *dev_info,
 #define V1 3U
 
    const uint32_t indices[8U] = { U0, V0, U0, V1, U1, V1, U1, V0 };
+   const VkRect2D *const rect = &mapping->src_rect;
    float delta[2U] = { 0.0f, 0.0f };
    int32_t non_normalized[4U];
    uint32_t src_flipped[2U];
@@ -3202,6 +3257,23 @@ static void pvr_tsp_floats(const struct pvr_device_info *dev_info,
          else
             delta[i] -= 0.25;
       }
+   }
+
+   /* Where the hardware samples at the pixel corner, the UVs are half a
+    * destination pixel short of the centres the deltas above assume: half a
+    * pixel's step of the UVs, which goes the other way in a mirrored
+    * direction.
+    */
+   if (corner_sample_pos) {
+      const float step[2U] = {
+         [X] =
+            (float)rect->extent.width / (float)mapping->dst_rect.extent.width,
+         [Y] =
+            (float)rect->extent.height / (float)mapping->dst_rect.extent.height,
+      };
+
+      delta[X] += mapping->flip_x ? -0.5f * step[X] : 0.5f * step[X];
+      delta[Y] += mapping->flip_y ? -0.5f * step[Y] : 0.5f * step[Y];
    }
 
    /* Normalize. */
@@ -3244,6 +3316,7 @@ pvr_isp_prim_block_tsp_vertex_block(const struct pvr_device_info *dev_info,
                                     const struct pvr_transfer_cmd_source *src,
                                     struct pvr_rect_mapping *mappings,
                                     bool custom_filter,
+                                    bool corner_sample_pos,
                                     uint32_t num_mappings,
                                     uint32_t mapping_offset,
                                     uint32_t tsp_comp_format_in_dw,
@@ -3275,9 +3348,10 @@ pvr_isp_prim_block_tsp_vertex_block(const struct pvr_device_info *dev_info,
                        : src->surface.z_position;
 
       pvr_tsp_floats(dev_info,
-                     &mappings[i].src_rect,
+                     &mappings[i],
                      recips,
                      custom_filter,
+                     corner_sample_pos,
                      z_present,
                      z_pos,
                      &layer);
@@ -3429,11 +3503,20 @@ static void pvr_isp_prim_block_isp_state(const struct pvr_device_info *dev_info,
                                          bool read_bgnd,
                                          uint32_t **const cs_ptr_out)
 {
+   const bool has_simple_internal_parameter_format_v1 =
+      PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v1);
    const bool has_simple_internal_parameter_format_v2 =
       PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2);
    uint32_t *cs_ptr = *cs_ptr_out;
 
-   if (has_simple_internal_parameter_format_v2) {
+   if (has_simple_internal_parameter_format_v1) {
+      pvr_csb_pack (cs_ptr, IPF_VERTEX_FORMAT_WORD_SIPF1, vert_fmt) {
+         vert_fmt.vf_varying_vertex_bytes =
+            tsp_data_size_in_bytes / num_isp_vertices;
+         vert_fmt.vf_vertex_total = num_isp_vertices - 1U;
+      }
+      cs_ptr += pvr_cmd_length(IPF_VERTEX_FORMAT_WORD_SIPF1);
+   } else if (has_simple_internal_parameter_format_v2) {
       const uint32_t tsp_data_per_vrx_in_bytes =
          tsp_data_size_in_bytes / num_isp_vertices;
 
@@ -3468,6 +3551,13 @@ static void pvr_isp_prim_block_isp_state(const struct pvr_device_info *dev_info,
       ispa.dwritedisable = true;
    }
    cs_ptr += pvr_cmd_length(TA_STATE_ISPA);
+
+   if (has_simple_internal_parameter_format_v1) {
+      /* Get back to 64 bits boundary. */
+      *cs_ptr++ = 0U;
+      *cs_ptr_out = cs_ptr;
+      return;
+   }
 
    if (has_simple_internal_parameter_format_v2) {
       *cs_ptr_out = cs_ptr;
@@ -3868,6 +3958,8 @@ pvr_isp_primitive_block(const struct pvr_device_info *dev_info,
                         uint32_t **cs_ptr_out)
 {
    struct pvr_transfer_3d_state *state = &prep_data->state;
+   const bool corner_sample_pos =
+      pvr_tq_corner_sample_pos(dev_info, transfer_cmd);
    uint32_t num_isp_vertices = num_mappings * 4U;
    uint32_t num_tsp_vertices_per_isp_vert;
    uint32_t tsp_data_size_in_bytes;
@@ -3938,6 +4030,7 @@ pvr_isp_primitive_block(const struct pvr_device_info *dev_info,
                                              src,
                                              mappings,
                                              custom_filter,
+                                             corner_sample_pos,
                                              num_mappings,
                                              mapping_offset,
                                              tsp_comp_format_in_dw,
@@ -3956,6 +4049,7 @@ pvr_isp_primitive_block(const struct pvr_device_info *dev_info,
                                              src,
                                              mappings,
                                              custom_filter,
+                                             corner_sample_pos,
                                              num_mappings,
                                              mapping_offset,
                                              tsp_comp_format_in_dw,
@@ -4015,6 +4109,19 @@ pvr_transfer_max_quads_per_pb(const struct pvr_device_info *dev_info)
                                                                       : 16U;
 }
 
+static inline uint32_t
+pvr_transfer_min_free_ctrl_stream_words(const struct pvr_device_info *dev_info)
+{
+   /* On version 1 a primitive entry and the link that may have to follow it
+    * take two words each.
+    */
+   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v1))
+      return 2U * pvr_cmd_length(IPF_CONTROL_STREAM_SIPF1);
+
+   return PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ? 2U
+                                                                      : 3U;
+}
+
 static inline uint8_t *pvr_isp_ctrl_stream_sipf_write_aligned(uint8_t *stream,
                                                               uint32_t data,
                                                               uint32_t size)
@@ -4050,6 +4157,7 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
    const uint32_t max_mappings_per_pb = pvr_transfer_max_quads_per_pb(dev_info);
    bool fill_blit = (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) != 0U;
    uint32_t free_ctrl_stream_words = ROGUE_IPF_CONTROL_STREAM_SIZE_DWORDS;
+   uint64_t *last_prim_entry = NULL;
    struct pvr_transfer_3d_state *const state = &prep_data->state;
    struct pvr_winsys_transfer_regs *const regs = &state->regs;
    struct pvr_transfer_pass *pass = NULL;
@@ -4060,6 +4168,7 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
    uint32_t prim_blk_size = 0U;
    uint32_t region_arrays_size;
    uint32_t num_region_arrays;
+   uint32_t region_array_idx = 0U;
    uint32_t total_stream_size;
    bool was_linked = false;
    uint32_t rem_mappings;
@@ -4215,6 +4324,17 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
                                        PVR_RESOLVE_BLEND &&
                                     src->surface.sample_count > 1U &&
                                     transfer_cmd->dst.sample_count <= 1U;
+            /* A copy into part of a compressed image comes here only to keep
+             * the rest of the tiles it touches, and copies joined into one job
+             * come here as rectangles of their own, so they take their source
+             * coordinates from the pixel position as copies into other images
+             * do. Interpolated over the two triangles of the rectangle, they
+             * differ on either side of its diagonal where they fall on a texel
+             * edge, and a nearest filter picks other texels there.
+             */
+            const bool pixel_coords =
+               !pass && src->mapping_count == 1U &&
+               (transfer_cmd->dst.fbc || transfer_cmd->source_count > 1U);
             struct pvr_tq_shader_properties *shader_props =
                &state->shader_props;
             struct pvr_tq_layer_properties *layer = &shader_props->layer_props;
@@ -4229,7 +4349,7 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
              */
             state->common_ptr = 0U;
             state->usc_const_reg_ptr = 0U;
-            /* We don't use state->dynamic_const_reg_ptr here. */
+            /* Only pixel_coords uses state->dynamic_const_reg_ptr here. */
 
             if (flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE)
                read_bgnd = true;
@@ -4248,7 +4368,12 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
             layer->pbe_format = pbe_src_format;
             layer->sample =
                (src->surface.mem_layout == PVR_MEMLAYOUT_3DTWIDDLED);
-            shader_props->iterated = true;
+            shader_props->iterated = !pixel_coords;
+
+            if (pixel_coords) {
+               layer->layer_floats =
+                  pvr_uv_floats(dev_info, transfer_cmd, source, state);
+            }
 
             shader_props->pick_component =
                pvr_pick_component_needed(&state->custom_mapping);
@@ -4328,6 +4453,22 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
             if (result != VK_SUCCESS)
                return result;
 
+            if (pixel_coords) {
+               uint32_t *mem_ptr = pvr_bo_suballoc_get_map_addr(pvr_bo);
+
+               state->dynamic_const_reg_ptr = 0U;
+               pvr_dma_texture_floats(transfer_cmd,
+                                      source,
+                                      state,
+                                      sh_reg_layout,
+                                      mem_ptr);
+
+               if (layer->sample) {
+                  mem_ptr[pvr_dynamic_const_reg_advance(sh_reg_layout, state)] =
+                     fui(src->surface.z_position);
+               }
+            }
+
             pvr_pds_encode_dma_burst(unitex_pds_prog.texture_dma_control,
                                      unitex_pds_prog.texture_dma_address,
                                      state->common_ptr,
@@ -4358,8 +4499,7 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
 
          while (rem_mappings > 0U) {
             const uint32_t min_free_ctrl_stream_words =
-               PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ? 2
-                                                                           : 3;
+               pvr_transfer_min_free_ctrl_stream_words(dev_info);
             const uint32_t num_mappings =
                MIN2(max_mappings_per_pb, rem_mappings);
             struct pvr_rect_mapping *mappings = NULL;
@@ -4369,9 +4509,10 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
             if (free_ctrl_stream_words < min_free_ctrl_stream_words) {
                pvr_dev_addr_t next_region_array_vaddr = stream_base_vaddr;
 
-               num_region_arrays++;
+               region_array_idx++;
+               assert(region_array_idx < num_region_arrays);
                next_region_array_vaddr.addr +=
-                  num_region_arrays *
+                  region_array_idx *
                   PVR_DW_TO_BYTES(ROGUE_IPF_CONTROL_STREAM_SIZE_DWORDS);
 
                if (PVR_HAS_FEATURE(dev_info,
@@ -4391,6 +4532,14 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
                      link_addr,
                      PVR_DW_TO_BYTES(
                         pvr_cmd_length(IPF_CONTROL_STREAM_LINK_SIPF2)));
+               } else if (PVR_HAS_FEATURE(dev_info,
+                                          simple_internal_parameter_format_v1)) {
+                  pvr_csb_pack ((uint64_t *)cs_ptr,
+                                IPF_CONTROL_STREAM_SIPF1,
+                                control_stream) {
+                     control_stream.cs_base = next_region_array_vaddr;
+                     control_stream.cs_link = true;
+                  }
                } else {
                   pvr_csb_pack (cs_ptr, IPF_CONTROL_STREAM, control_stream) {
                      control_stream.cs_type = ROGUE_IPF_CS_TYPE_LINK;
@@ -4400,7 +4549,7 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
 
                cs_ptr =
                   (uint32_t *)pvr_bo_suballoc_get_map_addr(pvr_cs_bo) +
-                  num_region_arrays * ROGUE_IPF_CONTROL_STREAM_SIZE_DWORDS;
+                  region_array_idx * ROGUE_IPF_CONTROL_STREAM_SIZE_DWORDS;
                free_ctrl_stream_words = ROGUE_IPF_CONTROL_STREAM_SIZE_DWORDS;
 
                was_linked = PVR_HAS_FEATURE(dev_info, ipf_creq_pf);
@@ -4495,6 +4644,21 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
                cs_ptr = (uint32_t *)cs_byte_ptr;
 
                free_ctrl_stream_words -= 2;
+            } else if (PVR_HAS_FEATURE(dev_info,
+                                       simple_internal_parameter_format_v1)) {
+               last_prim_entry = (uint64_t *)cs_ptr;
+
+               pvr_csb_pack (last_prim_entry, IPF_CONTROL_STREAM_SIPF1, word) {
+                  word.cs_base = prim_blk_addr;
+                  word.cs_prim_base_pres = true;
+                  /* Two triangles per mapping, four per index data word. */
+                  word.cs_prim_mask = BITFIELD_MASK(2U * num_mappings);
+                  word.cs_index_word_total = DIV_ROUND_UP(num_mappings, 2U) - 1U;
+                  word.cs_prim = true;
+               }
+               cs_ptr += pvr_cmd_length(IPF_CONTROL_STREAM_SIPF1);
+
+               free_ctrl_stream_words -= pvr_cmd_length(IPF_CONTROL_STREAM_SIPF1);
             } else {
                pvr_csb_pack (cs_ptr, IPF_PRIMITIVE_FORMAT, word) {
                   word.cs_type = ROGUE_IPF_CS_TYPE_PRIM;
@@ -4534,7 +4698,7 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
    }
 
    if (PVR_HAS_FEATURE(dev_info, ipf_creq_pf))
-      assert((num_region_arrays > 1) == was_linked);
+      assert((region_array_idx > 0U) == was_linked);
 
    if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2)) {
       uint8_t *cs_byte_ptr = (uint8_t *)cs_ptr;
@@ -4547,6 +4711,17 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
       cs_byte_ptr = pvr_isp_ctrl_stream_sipf_write_aligned(cs_byte_ptr, tmp, 1);
 
       cs_ptr = (uint32_t *)cs_byte_ptr;
+   } else if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v1)) {
+      uint64_t last;
+
+      /* Version 1 has no terminate entry; the last primitive entry says it is
+       * the last.
+       */
+      assert(last_prim_entry);
+      pvr_csb_pack (&last, IPF_CONTROL_STREAM_SIPF1, word) {
+         word.cs_last = true;
+      }
+      *last_prim_entry |= last;
    } else {
       pvr_csb_pack (cs_ptr, IPF_CONTROL_STREAM, word) {
          word.cs_type = ROGUE_IPF_CS_TYPE_TERM;
@@ -4571,6 +4746,17 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
           * presence of a link.
           */
          isp_rgn.cs_size_ipf_creq_pf = was_linked;
+      }
+   } else if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v1) &&
+              PVR_HAS_FEATURE(dev_info, ipf_creq_pf)) {
+      pvr_csb_pack (&regs->isp_rgn, CR_ISP_RGN_SIPF, isp_rgn) {
+         /* The number of primitive entries, the maximum once there is a
+          * link.
+          */
+         isp_rgn.cs_size_ipf_creq_pf =
+            was_linked ? ROGUE_CR_ISP_RGN_SIPF_CS_SIZE_IPF_CREQ_PF_MAX
+                       : MIN2(num_prim_blks,
+                              ROGUE_CR_ISP_RGN_SIPF_CS_SIZE_IPF_CREQ_PF_MAX);
       }
    } else {
       /* clang-format off */
@@ -4620,7 +4806,9 @@ static VkResult pvr_3d_clip_blit(struct pvr_transfer_ctx *ctx,
       ~(PVR_TRANSFER_CMD_FLAGS_FAST2D | PVR_TRANSFER_CMD_FLAGS_FILL |
         PVR_TRANSFER_CMD_FLAGS_DSMERGE | PVR_TRANSFER_CMD_FLAGS_PICKD);
 
-   bg_cmd.source_count = state->custom_mapping.pass_count > 0U ? 0 : 1;
+   bg_cmd.source_count =
+      state->custom_mapping.pass_count > 0U || state->sources_cover_scissor ? 0
+                                                                            : 1;
    if (bg_cmd.source_count > 0) {
       struct pvr_transfer_cmd_source *src = &bg_cmd.sources[0];
 
@@ -4930,7 +5118,7 @@ static bool pvr_double_stride(struct pvr_transfer_pass *pass, uint32_t stride)
       }
    }
 
-   pass->sources[0].mapping_count++;
+   pass->sources[0].mapping_count += new_mapping;
 
    return true;
 }
@@ -5596,6 +5784,104 @@ static VkResult pvr_reroute_to_clip(struct pvr_transfer_ctx *ctx,
    return vk_error(ctx->device, VK_ERROR_FORMAT_NOT_SUPPORTED);
 }
 
+/* The PBE writes a compressed image in whole 8x8 tiles, the pixels of a tile
+ * the transfer does not cover from the tile buffer. So a transfer into part of
+ * a compressed image gets the image in the tiles it touches as background
+ * first: the clip blit, with its scissor grown to whole tiles. Returns whether
+ * that is needed and the grown rectangle.
+ */
+static bool pvr_fbc_needs_background(const struct pvr_transfer_cmd_surface *dst,
+                                     const VkRect2D *scissor,
+                                     VkRect2D *rect_out)
+{
+   const int32_t x0 = scissor->offset.x & ~7;
+   const int32_t y0 = scissor->offset.y & ~7;
+   const int32_t x1 = MIN2(ALIGN_POT(scissor->offset.x +
+                                        (int32_t)scissor->extent.width,
+                                     8),
+                           (int32_t)dst->width);
+   const int32_t y1 = MIN2(ALIGN_POT(scissor->offset.y +
+                                        (int32_t)scissor->extent.height,
+                                     8),
+                           (int32_t)dst->height);
+
+   if (!dst->fbc)
+      return false;
+
+   *rect_out = (VkRect2D){
+      .offset = { x0, y0 },
+      .extent = { x1 - x0, y1 - y0 },
+   };
+
+   return x0 != scissor->offset.x || y0 != scissor->offset.y ||
+          x1 - x0 != (int32_t)scissor->extent.width ||
+          y1 - y0 != (int32_t)scissor->extent.height;
+}
+
+/* The format of as many bits a texel as the format has, in which a copy that
+ * neither filters nor converts can move its texels as they are, or
+ * VK_FORMAT_UNDEFINED.
+ */
+static VkFormat pvr_raw_format(VkFormat format)
+{
+   switch (vk_format_get_blocksizebits(format)) {
+   case 8U:
+      return VK_FORMAT_R8_UINT;
+   case 16U:
+      return VK_FORMAT_R8G8_UINT;
+   case 24U:
+      return VK_FORMAT_R8G8B8_UINT;
+   case 32U:
+      return VK_FORMAT_R32_UINT;
+   case 48U:
+      return VK_FORMAT_R16G16B16_UINT;
+   case 64U:
+      return VK_FORMAT_R32G32_UINT;
+   case 96U:
+      return VK_FORMAT_R32G32B32_UINT;
+   case 128U:
+      return VK_FORMAT_R32G32B32A32_UINT;
+   default:
+      return VK_FORMAT_UNDEFINED;
+   }
+}
+
+/* Copies joined into one job by pvr_transfer_group_cmd(), a source each, are
+ * the rectangles of a clip blit, which together cover its scissor. Only where
+ * they write part of the tiles of a compressed image does the clip blit read
+ * the image as its background.
+ */
+static VkResult pvr_3d_joined_blit(struct pvr_transfer_ctx *ctx,
+                                   const struct pvr_transfer_cmd *transfer_cmd,
+                                   struct pvr_transfer_prep_data *prep_data,
+                                   uint32_t pass_idx,
+                                   bool *finished_out)
+{
+   struct pvr_transfer_cmd clip_cmd = *transfer_cmd;
+   VkRect2D fbc_rect;
+
+   clip_cmd.flags |= PVR_TRANSFER_CMD_FLAGS_FAST2D;
+
+   /* As the copy of one rectangle does it in pvr_3d_copy_blit(). */
+   if (!clip_cmd.dst.fbc) {
+      const VkFormat raw_format = pvr_raw_format(clip_cmd.dst.vk_format);
+
+      if (raw_format != VK_FORMAT_UNDEFINED) {
+         for (uint32_t i = 0U; i < clip_cmd.source_count; i++)
+            clip_cmd.sources[i].surface.vk_format = raw_format;
+
+         clip_cmd.dst.vk_format = raw_format;
+      }
+   }
+
+   if (pvr_fbc_needs_background(&clip_cmd.dst, &clip_cmd.scissor, &fbc_rect))
+      clip_cmd.scissor = fbc_rect;
+   else
+      prep_data->state.sources_cover_scissor = true;
+
+   return pvr_3d_clip_blit(ctx, &clip_cmd, prep_data, pass_idx, finished_out);
+}
+
 static VkResult pvr_3d_copy_blit(struct pvr_transfer_ctx *ctx,
                                  struct pvr_transfer_cmd *transfer_cmd,
                                  struct pvr_transfer_prep_data *prep_data,
@@ -5608,7 +5894,27 @@ static VkResult pvr_3d_copy_blit(struct pvr_transfer_ctx *ctx,
    struct pvr_transfer_3d_state *state = &prep_data->state;
    struct pvr_transfer_cmd *active_cmd = transfer_cmd;
    struct pvr_transfer_cmd int_cmd;
+   VkRect2D fbc_rect;
    VkResult result;
+
+   if (transfer_cmd->source_count > 1U) {
+      return pvr_3d_joined_blit(ctx,
+                                transfer_cmd,
+                                prep_data,
+                                pass_idx,
+                                finished_out);
+   }
+
+   if (pvr_fbc_needs_background(&transfer_cmd->dst,
+                                &transfer_cmd->scissor,
+                                &fbc_rect)) {
+      return pvr_reroute_to_clip(ctx,
+                                 transfer_cmd,
+                                 &fbc_rect,
+                                 prep_data,
+                                 pass_idx,
+                                 finished_out);
+   }
 
    state->dont_force_pbe = false;
    state->pass_idx = pass_idx;
@@ -5623,50 +5929,24 @@ static VkResult pvr_3d_copy_blit(struct pvr_transfer_ctx *ctx,
        * don't know the actual pixel values - i.e. it has to be point sampled -
        * scaling doesn't matter as long as point sampled.
        */
+      /* Not for compressed images: the texture unit reads them right only
+       * in a normalized format, and the PBE has to compress what it writes
+       * in the layout the image's format has.
+       */
       if (src->surface.vk_format == transfer_cmd->dst.vk_format &&
           state->filter[0] == PVR_FILTER_POINT &&
           src->surface.sample_count <= transfer_cmd->dst.sample_count &&
-          (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) == 0U) {
-         uint32_t bpp;
+          (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) == 0U &&
+          !src->surface.fbc && !transfer_cmd->dst.fbc) {
+         const VkFormat raw_format =
+            pvr_raw_format(transfer_cmd->dst.vk_format);
 
-         int_cmd = *transfer_cmd;
-         active_cmd = &int_cmd;
-         bpp = vk_format_get_blocksizebits(int_cmd.dst.vk_format);
-
-         if (bpp > 0U) {
-            switch (bpp) {
-            case 8U:
-               int_cmd.sources[0].surface.vk_format = VK_FORMAT_R8_UINT;
-               break;
-            case 16U:
-               int_cmd.sources[0].surface.vk_format = VK_FORMAT_R8G8_UINT;
-               break;
-            case 24U:
-               int_cmd.sources[0].surface.vk_format = VK_FORMAT_R8G8B8_UINT;
-               break;
-            case 32U:
-               int_cmd.sources[0].surface.vk_format = VK_FORMAT_R32_UINT;
-               break;
-            case 48U:
-               int_cmd.sources[0].surface.vk_format = VK_FORMAT_R16G16B16_UINT;
-               break;
-            case 64U:
-               int_cmd.sources[0].surface.vk_format = VK_FORMAT_R32G32_UINT;
-               break;
-            case 96U:
-               int_cmd.sources[0].surface.vk_format = VK_FORMAT_R32G32B32_UINT;
-               break;
-            case 128U:
-               int_cmd.sources[0].surface.vk_format =
-                  VK_FORMAT_R32G32B32A32_UINT;
-               break;
-            default:
-               active_cmd = transfer_cmd;
-               break;
-            }
+         if (raw_format != VK_FORMAT_UNDEFINED) {
+            int_cmd = *transfer_cmd;
+            active_cmd = &int_cmd;
+            int_cmd.sources[0].surface.vk_format = raw_format;
+            int_cmd.dst.vk_format = raw_format;
          }
-
-         int_cmd.dst.vk_format = int_cmd.sources[0].surface.vk_format;
       }
    }
 
@@ -5945,17 +6225,331 @@ static VkResult pvr_submit_transfer(struct pvr_transfer_ctx *ctx,
                                                 signal_sync);
 }
 
+/* Transfers of a sub command that one job makes: first to last, joined into
+ * one transfer whose scissor holds all their rectangles where there is more
+ * than one.
+ */
+struct pvr_transfer_group {
+   struct pvr_transfer_cmd *first;
+   struct pvr_transfer_cmd *last;
+   uint32_t count;
+   VkRect2D scissor;
+};
+
+/* At least the bytes from the address of a surface that its texels take: the
+ * twiddled layouts round each dimension up to a power of two.
+ */
+static uint64_t
+pvr_transfer_surface_span(const struct pvr_transfer_cmd_surface *surface)
+{
+   uint64_t width = MAX2(surface->width, surface->stride);
+   uint64_t height = surface->height;
+   uint64_t depth = MAX2(surface->depth, 1U);
+
+   if (surface->mem_layout != PVR_MEMLAYOUT_LINEAR) {
+      width = util_next_power_of_two64(width);
+      height = util_next_power_of_two64(height);
+   }
+
+   if (surface->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)
+      depth = util_next_power_of_two64(depth);
+
+   return width * height * depth * MAX2(surface->sample_count, 1U) *
+          vk_format_get_blocksize(surface->vk_format);
+}
+
+static bool
+pvr_transfer_surfaces_overlap(const struct pvr_transfer_cmd_surface *a,
+                              const struct pvr_transfer_cmd_surface *b)
+{
+   return a->dev_addr.addr < b->dev_addr.addr + pvr_transfer_surface_span(b) &&
+          b->dev_addr.addr < a->dev_addr.addr + pvr_transfer_surface_span(a);
+}
+
+static bool
+pvr_transfer_surfaces_equal(const struct pvr_transfer_cmd_surface *a,
+                            const struct pvr_transfer_cmd_surface *b)
+{
+   return a->dev_addr.addr == b->dev_addr.addr && a->width == b->width &&
+          a->height == b->height && a->depth == b->depth &&
+          a->z_position == b->z_position && a->stride == b->stride &&
+          a->vk_format == b->vk_format && a->mem_layout == b->mem_layout &&
+          a->sample_count == b->sample_count && a->fbc == b->fbc;
+}
+
+static bool pvr_rects_intersect(const VkRect2D *a, const VkRect2D *b)
+{
+   return a->offset.x < b->offset.x + (int32_t)b->extent.width &&
+          b->offset.x < a->offset.x + (int32_t)a->extent.width &&
+          a->offset.y < b->offset.y + (int32_t)b->extent.height &&
+          b->offset.y < a->offset.y + (int32_t)a->extent.height;
+}
+
+/* Whether a transfer could share its job with others: the copy of one
+ * rectangle, unscaled, of a single sampled colour surface into another of
+ * the same format, which needs no custom mapping.
+ */
+static bool pvr_transfer_cmd_is_joinable(const struct pvr_device_info *dev_info,
+                                         const struct pvr_transfer_cmd *cmd,
+                                         struct pvr_transfer_join *join)
+{
+   const struct pvr_transfer_cmd_source *src = &cmd->sources[0U];
+   const struct pvr_rect_mapping *mapping = &src->mappings[0U];
+
+   if (cmd->flags &
+       (PVR_TRANSFER_CMD_FLAGS_FILL | PVR_TRANSFER_CMD_FLAGS_FAST2D |
+        PVR_TRANSFER_CMD_FLAGS_DSMERGE | PVR_TRANSFER_CMD_FLAGS_PICKD)) {
+      return false;
+   }
+
+   if (cmd->source_count != 1U || src->mapping_count != 1U || mapping->flip_x ||
+       mapping->flip_y ||
+       mapping->src_rect.extent.width != mapping->dst_rect.extent.width ||
+       mapping->src_rect.extent.height != mapping->dst_rect.extent.height ||
+       memcmp(&mapping->dst_rect, &cmd->scissor, sizeof(cmd->scissor))) {
+      return false;
+   }
+
+   if (src->surface.vk_format != cmd->dst.vk_format ||
+       vk_format_is_compressed(cmd->dst.vk_format) ||
+       vk_format_is_depth_or_stencil(cmd->dst.vk_format) ||
+       vk_format_get_plane_count(cmd->dst.vk_format) > 1U ||
+       src->surface.sample_count > 1U || cmd->dst.sample_count > 1U ||
+       src->surface.fbc) {
+      return false;
+   }
+
+   /* The clip blit of joined copies moves the texels as they are, with no
+    * unwind or extend of a custom mapping.
+    */
+   pvr_get_custom_mapping(dev_info, cmd, 3U, &join->custom_mapping);
+
+   return join->custom_mapping.pass_count == 0U &&
+          join->custom_mapping.texel_unwind_src == 0U &&
+          join->custom_mapping.texel_unwind_dst == 0U &&
+          join->custom_mapping.texel_extend_src == 1U &&
+          join->custom_mapping.texel_extend_dst == 1U;
+}
+
+/* Whether cmd can join the transfers of group, which first starts: a copy of
+ * the same kind into the same surface, whose rectangle meets none of theirs,
+ * so that the order of their writes does not matter, and which reads nothing
+ * of that surface, so that it cannot read what they write.
+ */
+static bool pvr_transfer_cmd_can_join(const struct pvr_device_info *dev_info,
+                                      const struct pvr_transfer_cmd *first,
+                                      const VkRect2D *rects,
+                                      uint32_t rect_count,
+                                      const struct pvr_transfer_cmd *cmd,
+                                      struct pvr_transfer_join *join)
+{
+   const struct pvr_transfer_cmd_source *first_src = &first->sources[0U];
+   const struct pvr_transfer_cmd_source *src = &cmd->sources[0U];
+
+   if (cmd->flags != first->flags ||
+       !pvr_transfer_surfaces_equal(&cmd->dst, &first->dst)) {
+      return false;
+   }
+
+   if (src->surface.vk_format != first_src->surface.vk_format ||
+       src->surface.mem_layout != first_src->surface.mem_layout ||
+       src->addr_mode != first_src->addr_mode ||
+       src->filter != first_src->filter ||
+       src->resolve_op != first_src->resolve_op) {
+      return false;
+   }
+
+   if (!pvr_transfer_cmd_is_joinable(dev_info, cmd, join) ||
+       pvr_transfer_surfaces_overlap(&src->surface, &cmd->dst)) {
+      return false;
+   }
+
+   for (uint32_t i = 0U; i < rect_count; i++) {
+      if (pvr_rects_intersect(&rects[i], &cmd->scissor))
+         return false;
+   }
+
+   return true;
+}
+
+/* Finds the transfers from first on that one job can make: as many copies
+ * that can join as the job has sources for, whose rectangles fill the
+ * rectangle around them, as the job writes all of it. Uploads of an image in
+ * rows or tiles, a transfer each, make one job instead of one each, and so
+ * save the fixed cost of a job on the GPU for each but one.
+ */
+static void pvr_transfer_group_find(struct pvr_transfer_ctx *ctx,
+                                    struct list_head *transfer_cmds,
+                                    struct pvr_transfer_cmd *first,
+                                    struct pvr_transfer_group *group)
+{
+   const struct pvr_device_info *dev_info = &ctx->device->pdevice->dev_info;
+   struct pvr_transfer_cmd *cmd = first;
+   VkRect2D rects[PVR_TRANSFER_MAX_SOURCES];
+   uint64_t area = 0U;
+   VkRect2D bbox;
+
+   *group = (struct pvr_transfer_group){
+      .first = first,
+      .last = first,
+      .count = 1U,
+      .scissor = first->scissor,
+   };
+
+   if (!ctx->join ||
+       !pvr_transfer_cmd_is_joinable(dev_info, first, ctx->join) ||
+       pvr_transfer_surfaces_overlap(&first->sources[0U].surface,
+                                     &first->dst)) {
+      return;
+   }
+
+   rects[0U] = first->scissor;
+   area = (uint64_t)first->scissor.extent.width * first->scissor.extent.height;
+   bbox = first->scissor;
+
+   for (uint32_t count = 1U; count < PVR_TRANSFER_MAX_SOURCES; count++) {
+      const VkRect2D *rect;
+      int32_t x0, y0, x1, y1;
+
+      if (cmd->link.next == transfer_cmds)
+         break;
+
+      cmd = list_entry(cmd->link.next, struct pvr_transfer_cmd, link);
+      if (!pvr_transfer_cmd_can_join(dev_info,
+                                     first,
+                                     rects,
+                                     count,
+                                     cmd,
+                                     ctx->join)) {
+         break;
+      }
+
+      rect = &cmd->scissor;
+      rects[count] = *rect;
+      area += (uint64_t)rect->extent.width * rect->extent.height;
+
+      x0 = MIN2(bbox.offset.x, rect->offset.x);
+      y0 = MIN2(bbox.offset.y, rect->offset.y);
+      x1 = MAX2(bbox.offset.x + (int32_t)bbox.extent.width,
+                rect->offset.x + (int32_t)rect->extent.width);
+      y1 = MAX2(bbox.offset.y + (int32_t)bbox.extent.height,
+                rect->offset.y + (int32_t)rect->extent.height);
+      bbox = (VkRect2D){
+         .offset = { x0, y0 },
+         .extent = { x1 - x0, y1 - y0 },
+      };
+
+      /* The rectangles meet nowhere, so they fill the box when their areas
+       * add up to its area.
+       */
+      if (area == (uint64_t)bbox.extent.width * bbox.extent.height) {
+         group->last = cmd;
+         group->count = count + 1U;
+         group->scissor = bbox;
+      }
+   }
+}
+
+/* The transfer that makes the job of a group: its first one, or the copies
+ * joined into one with a source each.
+ */
+static struct pvr_transfer_cmd *
+pvr_transfer_group_cmd(struct pvr_transfer_ctx *ctx,
+                       const struct pvr_transfer_group *group)
+{
+   struct pvr_transfer_cmd *joined = &ctx->join->cmd;
+   struct pvr_transfer_cmd *cmd = group->first;
+
+   if (group->count == 1U)
+      return group->first;
+
+   *joined = *group->first;
+   joined->scissor = group->scissor;
+
+   for (uint32_t i = 1U; i < group->count; i++) {
+      cmd = list_entry(cmd->link.next, struct pvr_transfer_cmd, link);
+      joined->sources[i] = cmd->sources[0U];
+   }
+
+   joined->source_count = group->count;
+
+   return joined;
+}
+
+/* Whether a transfer into a compressed image can leave the invalidation of the
+ * decompression caches, which the kernel makes once the transfer is done, to
+ * the job after it: one into the same image that reads none of it, as the
+ * transfers of a sub command run in order on their context and nothing else
+ * reads the image between them. An invalidation keeps the next job of the
+ * queue from starting before the kernel has seen this one done, which uploads
+ * in pieces paid for every piece.
+ */
+static bool
+pvr_transfer_defers_fbdc_invalidate(const struct pvr_transfer_cmd *transfer_cmd,
+                                    const struct pvr_transfer_group *next)
+{
+   struct pvr_transfer_cmd *next_cmd = next ? next->first : NULL;
+   VkRect2D rect;
+
+   if (!transfer_cmd->dst.fbc || !next_cmd || !next_cmd->dst.fbc ||
+       next_cmd->dst.dev_addr.addr != transfer_cmd->dst.dev_addr.addr) {
+      return false;
+   }
+
+   if (next_cmd->flags &
+       (PVR_TRANSFER_CMD_FLAGS_DSMERGE | PVR_TRANSFER_CMD_FLAGS_PICKD)) {
+      return false;
+   }
+
+   /* A transfer into part of the tiles reads the rest of them first. */
+   if (pvr_fbc_needs_background(&next_cmd->dst, &next->scissor, &rect))
+      return false;
+
+   for (struct pvr_transfer_cmd *cmd = next_cmd;;
+        cmd = list_entry(cmd->link.next, struct pvr_transfer_cmd, link)) {
+      for (uint32_t i = 0; i < cmd->source_count; i++) {
+         if (cmd->sources[i].surface.dev_addr.addr ==
+             transfer_cmd->dst.dev_addr.addr) {
+            return false;
+         }
+      }
+
+      if (cmd == next->last)
+         break;
+   }
+
+   return true;
+}
+
 static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
                                    struct pvr_transfer_cmd *transfer_cmd,
+                                   bool defer_fbdc_invalidate,
                                    struct vk_sync *wait,
                                    struct vk_sync *signal_sync)
 {
    struct pvr_transfer_prep_data *prep_data = NULL;
    struct pvr_transfer_prep_data *prev_prep_data;
-   struct pvr_transfer_submit submit = { 0U };
+   struct pvr_transfer_submit *submit;
    bool finished = false;
    uint32_t pass = 0U;
-   VkResult result;
+   VkResult result = VK_SUCCESS;
+
+   /* Each prepare holds the 3D state of a pass, which makes the array several
+    * hundred KiB: too much for the stack of the thread that submits, which on
+    * musl has 128 KiB, and too much to allocate for every transfer, as the
+    * allocator maps new pages for it each time. The context keeps one.
+    */
+   if (!ctx->submit) {
+      ctx->submit = vk_alloc(&ctx->device->vk.alloc,
+                             sizeof(*ctx->submit),
+                             8,
+                             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!ctx->submit)
+         return vk_error(ctx->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   submit = ctx->submit;
+   submit->prep_count = 0U;
 
    /* Transfer queue might decide to do a blit in multiple passes. When the
     * prepare doesn't set the finished flag this code will keep calling the
@@ -5979,14 +6573,16 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
 
    while (!finished) {
       prev_prep_data = prep_data;
-      prep_data = &submit.prep_array[submit.prep_count++];
+      prep_data = &submit->prep_array[submit->prep_count++];
 
       /* Clear down the memory before we write to this prep. */
       memset(prep_data, 0U, sizeof(*prep_data));
 
       if (pass == 0U) {
-         if (!pvr_3d_validate_addr(transfer_cmd))
-            return vk_error(ctx->device, VK_ERROR_FEATURE_NOT_PRESENT);
+         if (!pvr_3d_validate_addr(transfer_cmd)) {
+            result = vk_error(ctx->device, VK_ERROR_FEATURE_NOT_PRESENT);
+            break;
+         }
       } else {
          /* Transfer queue workarounds could use more than one pass with 3D
           * path.
@@ -6002,26 +6598,29 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
             pvr_3d_copy_blit(ctx, transfer_cmd, prep_data, pass, &finished);
       }
       if (result != VK_SUCCESS)
-         return result;
+         break;
+
+      prep_data->flags.fbdc_invalidate =
+         transfer_cmd->dst.fbc && !(finished && defer_fbdc_invalidate);
 
       /* Submit if we have finished the blit or if we are out of prepares. */
-      if (finished || submit.prep_count == ARRAY_SIZE(submit.prep_array)) {
+      if (finished || submit->prep_count == ARRAY_SIZE(submit->prep_array)) {
          result = pvr_submit_transfer(ctx,
-                                      &submit,
+                                      submit,
                                       wait,
                                       finished ? signal_sync : NULL);
          if (result != VK_SUCCESS)
-            return result;
+            break;
 
          /* Check if we need to reset prep_count. */
-         if (submit.prep_count == ARRAY_SIZE(submit.prep_array))
-            submit.prep_count = 0U;
+         if (submit->prep_count == ARRAY_SIZE(submit->prep_array))
+            submit->prep_count = 0U;
       }
 
       pass++;
    }
 
-   return VK_SUCCESS;
+   return result;
 }
 
 VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
@@ -6029,36 +6628,66 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
                                       struct vk_sync *wait_sync,
                                       struct vk_sync *signal_sync)
 {
-   list_for_each_entry_safe (struct pvr_transfer_cmd,
-                             transfer_cmd,
-                             sub_cmd->transfer_cmds,
-                             link) {
+   struct pvr_transfer_group group;
+   struct pvr_transfer_group next;
+
+   if (list_is_empty(sub_cmd->transfer_cmds))
+      return VK_SUCCESS;
+
+   if (!ctx->join) {
+      ctx->join = vk_alloc(&ctx->device->vk.alloc,
+                           sizeof(*ctx->join),
+                           8,
+                           VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   }
+
+   pvr_transfer_group_find(
+      ctx,
+      sub_cmd->transfer_cmds,
+      list_first_entry(sub_cmd->transfer_cmds, struct pvr_transfer_cmd, link),
+      &group);
+
+   for (;;) {
+      const bool is_last = group.last->link.next == sub_cmd->transfer_cmds;
       /* The fw guarantees that any kick on the same context will be
        * synchronized in submission order. This means only the first kick must
        * wait, and only the last kick need signal.
        */
       struct vk_sync *first_cmd_wait_sync = NULL;
       struct vk_sync *last_cmd_signal_sync = NULL;
+      struct pvr_transfer_cmd *transfer_cmd;
       VkResult result;
 
-      if (list_first_entry(sub_cmd->transfer_cmds,
-                           struct pvr_transfer_cmd,
-                           link) == transfer_cmd) {
+      if (group.first->link.prev == sub_cmd->transfer_cmds)
          first_cmd_wait_sync = wait_sync;
-      }
 
-      if (list_last_entry(sub_cmd->transfer_cmds,
-                          struct pvr_transfer_cmd,
-                          link) == transfer_cmd) {
+      if (is_last) {
          last_cmd_signal_sync = signal_sync;
+      } else {
+         pvr_transfer_group_find(
+            ctx,
+            sub_cmd->transfer_cmds,
+            list_entry(group.last->link.next, struct pvr_transfer_cmd, link),
+            &next);
       }
 
-      result = pvr_queue_transfer(ctx,
-                                  transfer_cmd,
-                                  first_cmd_wait_sync,
-                                  last_cmd_signal_sync);
+      /* The joined transfer lives in the context until the next group. */
+      transfer_cmd = pvr_transfer_group_cmd(ctx, &group);
+
+      result = pvr_queue_transfer(
+         ctx,
+         transfer_cmd,
+         pvr_transfer_defers_fbdc_invalidate(transfer_cmd,
+                                             is_last ? NULL : &next),
+         first_cmd_wait_sync,
+         last_cmd_signal_sync);
       if (result != VK_SUCCESS)
          return result;
+
+      if (is_last)
+         break;
+
+      group = next;
    }
 
    return VK_SUCCESS;

@@ -43,6 +43,7 @@ struct pvr_drm_winsys {
    /* Packed bvnc */
    uint64_t bvnc;
 
+   struct pvr_device_info dev_info;
    /* Packed drm version */
    uint32_t drm_version;
 
@@ -79,6 +80,8 @@ struct pvr_drm_winsys {
    /* Optional heaps */
    bool rgn_hdr_heap_present;
    struct pvr_drm_winsys_heap rgn_hdr_heap;
+   bool fbc_heap_present;
+   struct pvr_drm_winsys_heap fbc_heap;
 
    /* vma's for carveout memory regions */
    struct pvr_winsys_vma *pds_vma;

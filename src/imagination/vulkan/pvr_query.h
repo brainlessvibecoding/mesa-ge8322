@@ -16,6 +16,7 @@
 
 #include "vk_object.h"
 
+#include "pvr_bo.h"
 #include "pvr_common.h"
 
 struct pvr_device;
@@ -37,7 +38,33 @@ struct pvr_query_pool {
 
    struct pvr_suballoc_bo *result_buffer;
    struct pvr_suballoc_bo *availability_buffer;
+
+   /* A timestamp pool keeps its queries in a buffer of its own instead, which
+    * the firmware writes to: query_count 64-bit timestamps, then query_count
+    * 32-bit availability words.
+    */
+   struct pvr_bo *timestamp_bo;
 };
+
+static inline pvr_dev_addr_t
+pvr_query_pool_result_addr(const struct pvr_query_pool *pool)
+{
+   if (pool->timestamp_bo)
+      return pool->timestamp_bo->vma->dev_addr;
+
+   return pool->result_buffer->dev_addr;
+}
+
+static inline pvr_dev_addr_t
+pvr_query_pool_availability_addr(const struct pvr_query_pool *pool)
+{
+   if (pool->timestamp_bo) {
+      return PVR_DEV_ADDR_OFFSET(pool->timestamp_bo->vma->dev_addr,
+                                 pool->query_count * sizeof(uint64_t));
+   }
+
+   return pool->availability_buffer->dev_addr;
+}
 
 struct pvr_query_info {
    enum pvr_query_type type;

@@ -319,6 +319,8 @@ pco_precomp_data pco_get_precomp_data(pco_shader *shader)
       .coeffs = shader->data.common.coeffs,
       .shareds = shader->data.common.shareds,
       .size_dwords = size_dwords,
+      .scratch = shader->data.common.scratch,
+      .spill = shader->data.common.spilled_temps * sizeof(uint32_t),
    };
 }
 
@@ -399,6 +401,7 @@ enum pco_pck_format pco_pipe_to_pck_format(enum pipe_format format,
    case PIPE_FORMAT_R8G8_UNORM:
    case PIPE_FORMAT_R8G8B8_UNORM:
    case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
       pck_format = PCO_PCK_FORMAT_U8888;
       *scale = true;
       break;

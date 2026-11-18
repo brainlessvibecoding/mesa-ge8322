@@ -34,6 +34,7 @@
 #include "pvr_entrypoints.h"
 #include "pvr_instance.h"
 #include "pvr_macros.h"
+#include "pvr_queue.h"
 #include "pvr_winsys.h"
 #include "pvr_wsi.h"
 
@@ -121,11 +122,14 @@ void pvr_physical_device_free_pipeline_cache(
 }
 
 static void pvr_physical_device_get_supported_extensions(
+   const struct pvr_device_info *const dev_info,
    struct vk_device_extension_table *extensions, struct pvr_instance* instance)
 {
    *extensions = (struct vk_device_extension_table){
+      .KHR_8bit_storage = true,
+      .KHR_16bit_storage = true,
       .KHR_bind_memory2 = true,
-      .KHR_buffer_device_address = false,
+      .KHR_buffer_device_address = true,
       .KHR_copy_commands2 = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
@@ -134,6 +138,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_device_group = true,
       .KHR_driver_properties = true,
       .KHR_dynamic_rendering = true,
+      .KHR_dynamic_rendering_local_read = true,
       .KHR_external_fence = true,
       .KHR_external_fence_fd = true,
       .KHR_external_memory = true,
@@ -155,7 +160,10 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_maintenance3 = true,
       .KHR_maintenance4 = true,
       .KHR_maintenance5 = true,
+      .KHR_maintenance6 = true,
       .KHR_maintenance7 = true,
+      .KHR_maintenance8 = true,
+      .KHR_maintenance9 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_pipeline_executable_properties = true,
@@ -171,6 +179,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_draw_parameters = true,
       .KHR_shader_expect_assume = true,
+      .KHR_shader_float16_int8 = true,
       .KHR_shader_float_controls = true,
       .KHR_shader_float_controls2 = true,
       .KHR_shader_fma = true,
@@ -195,10 +204,14 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_vulkan_memory_model = true,
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_zero_initialize_workgroup_memory = true,
+      .ARM_rasterization_order_attachment_access = true,
+      .EXT_4444_formats = true,
+      .EXT_blend_operation_advanced = true,
       .EXT_border_color_swizzle = true,
       .EXT_color_write_enable = true,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
+      .EXT_depth_bias_control = true,
       .EXT_depth_clamp_zero_one = true,
       .EXT_depth_clip_enable = true,
       .EXT_device_memory_report = true,
@@ -212,21 +225,33 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_host_query_reset = true,
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_drm_format_modifier = true,
+      .EXT_image_robustness = true,
       .EXT_image_sliced_view_of_3d = true,
       .EXT_index_type_uint8 = true,
       .EXT_inline_uniform_block = true,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
-      .EXT_non_seamless_cube_map = true,
+      .EXT_multi_draw = true,
+      .EXT_mutable_descriptor_type = true,
+      /* The texture unit of cores without image state v2 filters cube maps
+       * seamlessly whatever the sampler says.
+       */
+      .EXT_non_seamless_cube_map =
+         PVR_HAS_FEATURE(dev_info, tpu_image_state_v2),
       .EXT_physical_device_drm = true,
+      .EXT_pipeline_creation_cache_control = true,
+      .EXT_pipeline_creation_feedback = true,
+      .EXT_pipeline_robustness = true,
       .EXT_primitive_topology_list_restart = true,
       .EXT_private_data = true,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
+      .EXT_rasterization_order_attachment_access = true,
       .EXT_robustness2 = true,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
+      .EXT_shader_atomic_float = true,
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_subgroup_ballot = true,
@@ -243,6 +268,7 @@ static void pvr_physical_device_get_supported_extensions(
                                                      &instance->drirc.options),
 #endif
       .IMG_filter_linear_2d = true,
+      .VALVE_mutable_descriptor_type = true,
    };
 }
 
@@ -256,16 +282,19 @@ static void pvr_physical_device_get_supported_features(
       .fullDrawIndexUint32 = true,
       .imageCubeArray = true,
       .independentBlend = true,
-      .geometryShader = false,
-      .tessellationShader = false,
+      .geometryShader = true,
+      /* Through poly: the vertex and control shaders run as compute shaders,
+       * the evaluation shader as the vertex shader.
+       */
+      .tessellationShader = true,
       .sampleRateShading = true,
-      .dualSrcBlend = false,
+      .dualSrcBlend = true,
       .logicOp = true,
       .multiDrawIndirect = true,
       .drawIndirectFirstInstance = true,
-      .depthClamp = false,
+      .depthClamp = true,
       .depthBiasClamp = true,
-      .fillModeNonSolid = false,
+      .fillModeNonSolid = true,
       .depthBounds = false,
       .wideLines = true,
       .largePoints = true,
@@ -273,13 +302,16 @@ static void pvr_physical_device_get_supported_features(
       .multiViewport = false,
       .samplerAnisotropy = true,
       .textureCompressionETC2 = true,
-      .textureCompressionASTC_LDR = false,
+      .textureCompressionASTC_LDR = PVR_HAS_FEATURE(dev_info, astc),
       .textureCompressionBC = false,
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = false,
-      .vertexPipelineStoresAndAtomics = false,
+      .vertexPipelineStoresAndAtomics = true,
       .fragmentStoresAndAtomics = true,
-      .shaderTessellationAndGeometryPointSize = false,
+      /* The geometry shader and the tessellation evaluation shader, run as
+       * the vertex shader, write the point size as a vertex shader does.
+       */
+      .shaderTessellationAndGeometryPointSize = true,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
       .shaderStorageImageMultisample = false,
@@ -292,8 +324,8 @@ static void pvr_physical_device_get_supported_features(
       .shaderClipDistance = true,
       .shaderCullDistance = true,
       .shaderFloat64 = false,
-      .shaderInt64 = false,
-      .shaderInt16 = false,
+      .shaderInt64 = true,
+      .shaderInt16 = true,
       .shaderResourceResidency = false,
       .shaderResourceMinLod = false,
       .sparseBinding = false,
@@ -306,13 +338,13 @@ static void pvr_physical_device_get_supported_features(
       .sparseResidency16Samples = false,
       .sparseResidencyAliased = false,
       .variableMultisampleRate = false,
-      .inheritedQueries = false,
+      .inheritedQueries = true,
 
       /* Vulkan 1.1 */
-      .storageBuffer16BitAccess = false,
-      .uniformAndStorageBuffer16BitAccess = false,
-      .storagePushConstant16 = false,
-      .storageInputOutput16 = false,
+      .storageBuffer16BitAccess = true,
+      .uniformAndStorageBuffer16BitAccess = true,
+      .storagePushConstant16 = true,
+      .storageInputOutput16 = true,
       .variablePointers = false,
       .protectedMemory = false,
       .samplerYcbcrConversion = true,
@@ -320,13 +352,13 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.2 */
       .samplerMirrorClampToEdge = true,
       .drawIndirectCount = false,
-      .storageBuffer8BitAccess = false,
-      .uniformAndStorageBuffer8BitAccess = false,
-      .storagePushConstant8 = false,
+      .storageBuffer8BitAccess = true,
+      .uniformAndStorageBuffer8BitAccess = true,
+      .storagePushConstant8 = true,
       .shaderBufferInt64Atomics = false,
       .shaderSharedInt64Atomics = false,
-      .shaderFloat16 = false,
-      .shaderInt8 = false,
+      .shaderFloat16 = true,
+      .shaderInt8 = true,
       .descriptorIndexing = false,
       .shaderInputAttachmentArrayDynamicIndexing = true,
       .shaderUniformTexelBufferArrayDynamicIndexing = true,
@@ -351,9 +383,9 @@ static void pvr_physical_device_get_supported_features(
       .samplerFilterMinmax = false,
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
-      .vulkanMemoryModelAvailabilityVisibilityChains = false,
+      .vulkanMemoryModelAvailabilityVisibilityChains = true,
       .shaderOutputViewportIndex = false,
-      .shaderOutputLayer = false,
+      .shaderOutputLayer = true,
       .subgroupBroadcastDynamicId = true,
 
       /* VK_EXT_depth_clamp_zero_one */
@@ -376,8 +408,17 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.4 / VK_KHR_maintenance5 */
       .maintenance5 = true,
 
+      /* Vulkan 1.4 / VK_KHR_maintenance6 */
+      .maintenance6 = true,
+
       /* VK_KHR_maintenance7 */
       .maintenance7 = true,
+
+      /* VK_KHR_maintenance8 */
+      .maintenance8 = true,
+
+      /* VK_KHR_maintenance9 */
+      .maintenance9 = true,
 
       /* Vulkan 1.1 / VK_KHR_shader_draw_parameters */
       .shaderDrawParameters = true,
@@ -414,11 +455,18 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustBufferAccess2 = false,
-      .robustImageAccess2 = false,
+      .robustImageAccess2 = true,
       .nullDescriptor = true,
+
+      /* Vulkan 1.4 / VK_EXT_pipeline_robustness */
+      .pipelineRobustness = true,
 
       /* Vulkan 1.2 / VK_KHR_uniform_buffer_standard_layout */
       .uniformBufferStandardLayout = true,
+
+      /* Vulkan 1.3 / VK_EXT_4444_formats */
+      .formatA4R4G4B4 = true,
+      .formatA4B4G4R4 = true,
 
       /* VK_EXT_color_write_enable */
       .colorWriteEnable = true,
@@ -429,12 +477,13 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.3 / VK_EXT_extended_dynamic_state2 */
       .extendedDynamicState2 = true,
       .extendedDynamicState2LogicOp = false,
-      .extendedDynamicState2PatchControlPoints = false,
+      /* Tessellated draws give poly the input patch size each time. */
+      .extendedDynamicState2PatchControlPoints = true,
 
       /* VK_EXT_extended_dynamic_state3 */
       .extendedDynamicState3TessellationDomainOrigin = false,
-      .extendedDynamicState3DepthClampEnable = false,
-      .extendedDynamicState3PolygonMode = false,
+      .extendedDynamicState3DepthClampEnable = true,
+      .extendedDynamicState3PolygonMode = true,
       .extendedDynamicState3RasterizationSamples = true,
       .extendedDynamicState3SampleMask = true,
       .extendedDynamicState3AlphaToCoverageEnable = true,
@@ -446,11 +495,11 @@ static void pvr_physical_device_get_supported_features(
       .extendedDynamicState3RasterizationStream = false,
       .extendedDynamicState3ConservativeRasterizationMode = false,
       .extendedDynamicState3ExtraPrimitiveOverestimationSize = false,
-      .extendedDynamicState3DepthClipEnable = false,
+      .extendedDynamicState3DepthClipEnable = true,
       .extendedDynamicState3SampleLocationsEnable = false,
       .extendedDynamicState3ColorBlendAdvanced = false,
-      .extendedDynamicState3ProvokingVertexMode = false,
-      .extendedDynamicState3LineRasterizationMode = false,
+      .extendedDynamicState3ProvokingVertexMode = true,
+      .extendedDynamicState3LineRasterizationMode = true,
       .extendedDynamicState3LineStippleEnable = false,
       .extendedDynamicState3DepthClipNegativeOneToOne = false,
       .extendedDynamicState3ViewportWScalingEnable = false,
@@ -474,9 +523,17 @@ static void pvr_physical_device_get_supported_features(
       .inlineUniformBlock = true,
       .descriptorBindingInlineUniformBlockUpdateAfterBind = true,
 
-      /* VK_EXT_image_2d_view_of_3d */
+      /* VK_EXT_image_2d_view_of_3d: sampling a slice of a 3D image takes a 3D
+       * sample with the slice from the descriptor, which every 2D sample of
+       * the device's shaders would have to be compiled as, as they cannot
+       * tell the views apart. Zink uses 2D views of 3D images for storage
+       * images only.
+       */
       .image2DViewOf3D = true,
-      .sampler2DViewOf3D = true,
+      .sampler2DViewOf3D = false,
+
+      /* Vulkan 1.3 / VK_EXT_image_robustness */
+      .robustImageAccess = true,
 
       /* VK_EXT_image_sliced_view_of_3d */
       .imageSlicedViewOf3D = true,
@@ -486,8 +543,17 @@ static void pvr_physical_device_get_supported_features(
       .memoryMapRangePlaced = false,
       .memoryUnmapReserve = true,
 
+      /* VK_EXT_multi_draw */
+      .multiDraw = true,
+
+      /* VK_EXT_mutable_descriptor_type */
+      .mutableDescriptorType = true,
+
       /* VK_EXT_non_seamless_cube_map */
-      .nonSeamlessCubeMap = true,
+      .nonSeamlessCubeMap = PVR_HAS_FEATURE(dev_info, tpu_image_state_v2),
+
+      /* Vulkan 1.3 / VK_EXT_pipeline_creation_cache_control */
+      .pipelineCreationCacheControl = true,
 
       /* Vulkan 1.3 / VK_EXT_private_data */
       .privateData = true,
@@ -509,12 +575,21 @@ static void pvr_physical_device_get_supported_features(
       .transformFeedback = true,
 
       /* Vulkan 1.2 / VK_KHR_buffer_device_address */
-      .bufferDeviceAddress = false,
+      .bufferDeviceAddress = true,
       .bufferDeviceAddressCaptureReplay = false,
       .bufferDeviceAddressMultiDevice = false,
 
       /* VK_KHR_shader_expect_assume */
       .shaderExpectAssume = true,
+
+      /* VK_EXT_shader_atomic_float: loads, stores and exchanges, which the
+       * integer atomics do bit for bit, and adds, which the USC does not
+       * have and pco makes compare and swap loops of.
+       */
+      .shaderBufferFloat32Atomics = true,
+      .shaderBufferFloat32AtomicAdd = true,
+      .shaderSharedFloat32Atomics = true,
+      .shaderSharedFloat32AtomicAdd = true,
 
       /* VK_EXT_shader_demote_to_helper_invocation */
       .shaderDemoteToHelperInvocation = true,
@@ -568,8 +643,29 @@ static void pvr_physical_device_get_supported_features(
       /* VK_EXT_primitive_topology_list_restart */
       .primitiveTopologyListRestart = true,
 
+      /* VK_EXT_rasterization_order_attachment_access */
+      .rasterizationOrderColorAttachmentAccess = true,
+      .rasterizationOrderDepthAttachmentAccess = false,
+      .rasterizationOrderStencilAttachmentAccess = false,
+
+      /* VK_EXT_blend_operation_advanced: blended in the fragment shader, in
+       * the order the ISP gives the fragments.
+       */
+      .advancedBlendCoherentOperations = true,
+
       /* VK_EXT_custom_border_color */
       .customBorderColors = true,
+
+      /* VK_EXT_depth_bias_control: with ern42307 the bias of UNORM formats is
+       * exactly r, and floating point formats take the equation of their own
+       * representation. A render takes one of the two equations, so neither
+       * the float representation (r of 1) nor the UNORM one of floating point
+       * formats can be mixed with the format's in a render.
+       */
+      .depthBiasControl = true,
+      .leastRepresentableValueForceUnormRepresentation = false,
+      .floatRepresentation = false,
+      .depthBiasExact = PVR_HAS_ENHANCEMENT(dev_info, 42307),
 
       /* VK_EXT_depth_clip_enable */
       .depthClipEnable = true,
@@ -585,6 +681,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.2 / VK_KHR_dynamic_rendering */
       .dynamicRendering = true,
+
+      /* Vulkan 1.4 / VK_KHR_dynamic_rendering_local_read */
+      .dynamicRenderingLocalRead = true,
 
       /* VK_KHR_pipeline_executable_properties */
       .pipelineExecutableInfo = true,
@@ -606,7 +705,7 @@ static uint32_t get_api_version(void)
    if (version_override)
       return version_override;
 
-   return VK_MAKE_API_VERSION(0, 1, 2, VK_HEADER_VERSION);
+   return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
 }
 
 static unsigned
@@ -629,10 +728,22 @@ static bool pvr_physical_device_get_properties(
 
    const uint32_t max_render_size = rogue_get_render_size_max(dev_info);
 
+   /* Work groups beyond one task's instances run as several tasks in one USC,
+    * which the cores with barriers across tasks allow up to the CDM's limit;
+    * the others keep the 128 invocations Vulkan asks for.
+    */
+   const uint32_t max_work_group_size =
+      MAX2(rogue_get_compute_max_work_group_size(dev_info), 128U);
+
    const uint32_t max_sample_bits = ((max_multisample << 1) - 1);
 
-   UNUSED const uint32_t max_user_vertex_components =
+   const uint32_t max_user_vertex_components =
       pvr_get_max_user_vertex_output_components(dev_info);
+
+   /* A descriptor set can hold what each stage can use: vertex, geometry,
+    * the two tessellation stages, fragment and compute.
+    */
+   const uint32_t stage_count = 6U;
 
    const bool usc_alu_roundingmode_rne =
       PVR_HAS_FEATURE(dev_info, usc_alu_roundingmode_rne);
@@ -684,28 +795,28 @@ static bool pvr_physical_device_get_properties(
       .maxImageDimensionCube = max_render_size,
       .maxImageArrayLayers = rogue_get_render_size_max_z(dev_info),
       .maxTexelBufferElements = 64U * 1024U,
-      .maxUniformBufferRange = 16U * 1024U,
+      .maxUniformBufferRange = PVR_MAX_UNIFORM_BUFFER_RANGE,
       .maxStorageBufferRange = 128U * 1024U * 1024U,
-      .maxPushConstantsSize = 128U,
+      .maxPushConstantsSize = PVR_MAX_PUSH_CONSTANTS_SIZE,
       .maxMemoryAllocationCount = 4096U,
       .maxSamplerAllocationCount = 4000U,
       .bufferImageGranularity = 1U,
       .sparseAddressSpaceSize = 0U, /* Requires sparseBinding */
-      .maxBoundDescriptorSets = 4U,
+      .maxBoundDescriptorSets = PVR_MAX_DESCRIPTOR_SETS,
       .maxPerStageDescriptorSamplers = 16,
       .maxPerStageDescriptorUniformBuffers = 13,
       .maxPerStageDescriptorStorageBuffers = 16,
       .maxPerStageDescriptorSampledImages = 16,
       .maxPerStageDescriptorStorageImages = 4,
       .maxPerStageDescriptorInputAttachments = 4,
-      .maxPerStageResources = 57,
-      .maxDescriptorSetSamplers = 3U * 16U,
-      .maxDescriptorSetUniformBuffers = 3U * 12U,
+      .maxPerStageResources = 61,
+      .maxDescriptorSetSamplers = stage_count * 16U,
+      .maxDescriptorSetUniformBuffers = stage_count * 12U,
       .maxDescriptorSetUniformBuffersDynamic = 8U,
-      .maxDescriptorSetStorageBuffers = 3U * 4U,
+      .maxDescriptorSetStorageBuffers = stage_count * 4U,
       .maxDescriptorSetStorageBuffersDynamic = 4U,
-      .maxDescriptorSetSampledImages = 3U * 16U,
-      .maxDescriptorSetStorageImages = 3U * 4U,
+      .maxDescriptorSetSampledImages = stage_count * 16U,
+      .maxDescriptorSetStorageImages = stage_count * 4U,
       .maxDescriptorSetInputAttachments = 4U,
 
       /* Vertex Shader Limits */
@@ -713,32 +824,36 @@ static bool pvr_physical_device_get_properties(
       .maxVertexInputBindings = 16U,
       .maxVertexInputAttributeOffset = 2048U - 1U,
       .maxVertexInputBindingStride = 2048U,
-      .maxVertexOutputComponents = 64U,
+      .maxVertexOutputComponents = max_user_vertex_components,
 
       /* Tessellation Limits */
       /* Requires tessellationShader */
-      .maxTessellationGenerationLevel = 0U,
-      .maxTessellationPatchSize = 0U,
-      .maxTessellationControlPerVertexInputComponents = 0U,
-      .maxTessellationControlPerVertexOutputComponents = 0U,
-      .maxTessellationControlPerPatchOutputComponents = 0U,
-      .maxTessellationControlTotalOutputComponents = 0U,
-      .maxTessellationEvaluationInputComponents = 0U,
-      .maxTessellationEvaluationOutputComponents = 0U,
+      .maxTessellationGenerationLevel = 64U,
+      .maxTessellationPatchSize = 32U,
+      .maxTessellationControlPerVertexInputComponents = 64U,
+      .maxTessellationControlPerVertexOutputComponents = 128U,
+      .maxTessellationControlPerPatchOutputComponents = 120U,
+      .maxTessellationControlTotalOutputComponents = 4216U,
+      .maxTessellationEvaluationInputComponents = 128U,
+      .maxTessellationEvaluationOutputComponents = max_user_vertex_components,
 
       /* Geometry Shader Limits */
       /* Requires geometryShader */
-      .maxGeometryShaderInvocations = 0U,
-      .maxGeometryInputComponents = 0U,
-      .maxGeometryOutputComponents = 0U,
-      .maxGeometryOutputVertices = 0U,
-      .maxGeometryTotalOutputComponents = 0U,
+      .maxGeometryShaderInvocations = 32U,
+      .maxGeometryInputComponents = 64U,
+      .maxGeometryOutputComponents = max_user_vertex_components,
+      .maxGeometryOutputVertices = 256U,
+      .maxGeometryTotalOutputComponents = 1024U,
 
       /* Fragment Shader Limits */
-      .maxFragmentInputComponents = 64U,
-      .maxFragmentOutputAttachments = 4U,
-      .maxFragmentDualSrcAttachments = 0U, /* Requires dualSrcBlend */
-      .maxFragmentCombinedOutputResources = 4U,
+      .maxFragmentInputComponents = max_user_vertex_components,
+      .maxFragmentOutputAttachments = PVR_MAX_COLOR_ATTACHMENTS,
+      .maxFragmentDualSrcAttachments = 1U,
+      /* The colour attachments with the storage buffers and storage images a
+       * fragment shader may write (maxPerStageDescriptorStorageBuffers and
+       * maxPerStageDescriptorStorageImages), which nothing limits together.
+       */
+      .maxFragmentCombinedOutputResources = PVR_MAX_COLOR_ATTACHMENTS + 16U + 4U,
 
       /* Compute Shader Limits */
       .maxComputeSharedMemorySize = 16U * 1024U,
@@ -747,11 +862,11 @@ static bool pvr_physical_device_get_properties(
          [1] = (64U * 1024U) - 1,
          [2] = (64U * 1024U) - 1,
       },
-      .maxComputeWorkGroupInvocations = 128U,
+      .maxComputeWorkGroupInvocations = max_work_group_size,
       .maxComputeWorkGroupSize = {
-        [0] = 128U,
-        [1] = 128U,
-        [2] = 64U,
+        [0] = max_work_group_size,
+        [1] = max_work_group_size,
+        [2] = MIN2(max_work_group_size, 64U),
       },
 
       /* Rasterization Limits */
@@ -790,22 +905,22 @@ static bool pvr_physical_device_get_properties(
 
       .maxFramebufferWidth = max_render_size,
       .maxFramebufferHeight = max_render_size,
-      .maxFramebufferLayers = 256U,
+      .maxFramebufferLayers = PVR_MAX_RENDER_LAYERS,
 
       /* Note: update nir_shader_compiler_options.max_samples when changing this. */
       .framebufferColorSampleCounts = max_sample_bits,
       .framebufferDepthSampleCounts = max_sample_bits,
       .framebufferStencilSampleCounts = max_sample_bits,
       .framebufferNoAttachmentsSampleCounts = max_sample_bits,
-      .maxColorAttachments = 4U,
+      .maxColorAttachments = PVR_MAX_COLOR_ATTACHMENTS,
       .sampledImageColorSampleCounts = max_sample_bits,
       .sampledImageIntegerSampleCounts = max_sample_bits,
       .sampledImageDepthSampleCounts = max_sample_bits,
       .sampledImageStencilSampleCounts = max_sample_bits,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT, /* Requires shaderStorageImageMultisample */
       .maxSampleMaskWords = 1U,
-      .timestampComputeAndGraphics = false,
-      .timestampPeriod = 0.0f,
+      .timestampComputeAndGraphics = pdevice->ws->features.supports_timestamps,
+      .timestampPeriod = pdevice->ws->features.supports_timestamps ? 1.0f : 0.0f,
 
       .maxClipDistances = PVR_MAX_USER_PLANES,
       .maxCullDistances = PVR_MAX_USER_PLANES,
@@ -825,7 +940,8 @@ static bool pvr_physical_device_get_properties(
       .standardSampleLocations = true,
       .optimalBufferCopyOffsetAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
       .optimalBufferCopyRowPitchAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
-      .nonCoherentAtomSize = 1U,
+      /* The kernel syncs host-cached memory with the CPU in cache lines. */
+      .nonCoherentAtomSize = 64U,
 
       /* Vulkan 1.1 */
       .subgroupSize = ROGUE_MAX_INSTANCES_PER_TASK,
@@ -902,9 +1018,13 @@ static bool pvr_physical_device_get_properties(
       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4U,
       .maxDescriptorSetInlineUniformBlocks = 4U,
       .maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4U,
+      .maxInlineUniformTotalSize = 4U * 256U,
 
       /* VK_EXT_map_memory_placed */
       .minPlacedMemoryMapAlignment = pdevice->ws->page_size,
+
+      /* VK_EXT_multi_draw */
+      .maxMultiDrawCount = 2048,
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexModePerPipeline = true,
@@ -913,6 +1033,16 @@ static bool pvr_physical_device_get_properties(
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustStorageBufferAccessSizeAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
       .robustUniformBufferAccessSizeAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
+
+      /* Vulkan 1.4 / VK_EXT_pipeline_robustness */
+      .defaultRobustnessStorageBuffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .defaultRobustnessUniformBuffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .defaultRobustnessVertexInputs =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .defaultRobustnessImages =
+         VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
 
       /* Vulkan 1.2 / VK_KHR_shader_float_controls */
       .denormBehaviorIndependence =
@@ -992,9 +1122,22 @@ static bool pvr_physical_device_get_properties(
       .nonStrictSinglePixelWideLinesUseParallelogram = false,
       .nonStrictWideLinesUseParallelogram = true,
 
+      /* Vulkan 1.4 / VK_KHR_maintenance6 */
+      .blockTexelViewCompatibleMultipleLayers = false,
+      .maxCombinedImageSamplerDescriptorCount = 1,
+      .fragmentShadingRateClampCombinerInputs = false,
+
       /* Vulkan 1.4 / VK_EXT_vertex_attribute_divisor / VK_KHR_vertex_attribute_divisor */
       .maxVertexAttribDivisor = UINT32_MAX,
       .supportsNonZeroFirstInstance = true,
+
+      /* VK_EXT_blend_operation_advanced */
+      .advancedBlendMaxColorAttachments = PVR_MAX_COLOR_ATTACHMENTS,
+      .advancedBlendIndependentBlend = true,
+      .advancedBlendNonPremultipliedSrcColor = true,
+      .advancedBlendNonPremultipliedDstColor = true,
+      .advancedBlendCorrelatedOverlap = true,
+      .advancedBlendAllOperations = true,
 
       /* VK_EXT_custom_border_color */
       .maxCustomBorderColorSamplers =
@@ -1043,6 +1186,13 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic = PVR_MAX_DESCRIPTOR_SET_UNIFORM_DYNAMIC_BUFFERS,
       .maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic = PVR_MAX_DESCRIPTOR_SET_STORAGE_DYNAMIC_BUFFERS,
       .maxDescriptorSetUpdateAfterBindTotalBuffersDynamic = PVR_MAX_DYNAMIC_BUFFERS,
+
+      /* VK_KHR_maintenance9: vertex shader inputs without an attribute read
+       * zeros (pco_nir_pvi()).
+       */
+      .image2DViewOf3DSparse = false,
+      .defaultVertexAttributeValue =
+         VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ZERO_KHR,
    };
 
    if (strlen(pdevice->instance->drirc.debug.force_vk_devicename) > 0) {
@@ -1236,7 +1386,8 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
 
    result =
       pvr_winsys_create(render_path, display_path, true,
-                        &instance->vk.alloc, &ws);
+                        &instance->vk.alloc,
+                        VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE, &ws);
    if (result != VK_SUCCESS)
       goto err_vk_free_display_path;
 
@@ -1278,9 +1429,34 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
    pdevice->memory.memoryTypes[0].heapIndex = 0;
 
-   pvr_physical_device_get_supported_extensions(&supported_extensions, instance);
+   /* Memory the CPU reads back: write-combined memory is slow to read. */
+   if (pdevice->ws->features.supports_cpu_cached) {
+      pdevice->memory.memoryTypes[1].propertyFlags =
+         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+         VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+      pdevice->memory.memoryTypes[1].heapIndex = 0;
+      pdevice->memory.memoryTypeCount = 2;
+   }
+
+   pvr_physical_device_get_supported_extensions(&pdevice->dev_info,
+                                                &supported_extensions,
+                                                instance);
+
+   /* Timestamps come from the firmware, through the kernel's timestamp jobs,
+    * in nanoseconds of CLOCK_MONOTONIC.
+    */
+   supported_extensions.KHR_calibrated_timestamps =
+      pdevice->ws->features.supports_timestamps;
+   supported_extensions.EXT_calibrated_timestamps =
+      pdevice->ws->features.supports_timestamps;
    pvr_physical_device_get_supported_features(&pdevice->dev_info,
                                               &supported_features);
+   /* Capture and replay place the memory's mapping, which the winsys has to
+    * offer.
+    */
+   supported_features.bufferDeviceAddressCaptureReplay =
+      !!pdevice->ws->ops->heap_alloc_placed;
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
       result = vk_errorf(instance,
                          VK_ERROR_INITIALIZATION_FAILED,
@@ -1364,45 +1540,79 @@ err_out:
    return result;
 }
 
-const static VkQueueFamilyProperties pvr_queue_family_properties = {
-   .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT |
-                 VK_QUEUE_TRANSFER_BIT,
-   .queueCount = PVR_MAX_QUEUES,
-   .timestampValidBits = 0,
-   .minImageTransferGranularity = { 1, 1, 1 },
-};
+const static VkQueueFamilyProperties
+   pvr_queue_family_properties[PVR_QUEUE_FAMILY_COUNT] = {
+      [PVR_QUEUE_FAMILY_UNIVERSAL] = {
+         .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT |
+                       VK_QUEUE_TRANSFER_BIT,
+         .queueCount = PVR_MAX_QUEUES,
+         .timestampValidBits = 0,
+         .minImageTransferGranularity = { 1, 1, 1 },
+      },
+      [PVR_QUEUE_FAMILY_COMPUTE] = {
+         .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+         .queueCount = PVR_MAX_QUEUES,
+         .timestampValidBits = 0,
+         .minImageTransferGranularity = { 1, 1, 1 },
+      },
+      /* Its queues have the transfer, compute and query contexts of the
+       * compute family's, the copies and fills taking either.
+       */
+      [PVR_QUEUE_FAMILY_TRANSFER] = {
+         .queueFlags = VK_QUEUE_TRANSFER_BIT,
+         .queueCount = PVR_MAX_QUEUES,
+         .timestampValidBits = 0,
+         .minImageTransferGranularity = { 1, 1, 1 },
+      },
+   };
 
 void pvr_GetPhysicalDeviceQueueFamilyProperties2(
    VkPhysicalDevice physicalDevice,
    uint32_t *pQueueFamilyPropertyCount,
    VkQueueFamilyProperties2 *pQueueFamilyProperties)
 {
+   VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2,
                           out,
                           pQueueFamilyProperties,
                           pQueueFamilyPropertyCount);
 
-   vk_outarray_append_typed (VkQueueFamilyProperties2, &out, p) {
-      p->queueFamilyProperties = pvr_queue_family_properties;
+   for (uint32_t i = 0; i < ARRAY_SIZE(pvr_queue_family_properties); i++) {
+      vk_outarray_append_typed (VkQueueFamilyProperties2, &out, p) {
+         p->queueFamilyProperties = pvr_queue_family_properties[i];
 
-      vk_foreach_struct (sType, ext, p->pNext) {
-         switch (sType) {
-         case VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES: {
-            VkQueueFamilyGlobalPriorityProperties
-               *pvr_queue_global_family_properties =
+         if (pdevice->ws->features.supports_timestamps)
+            p->queueFamilyProperties.timestampValidBits = 64;
+
+         vk_foreach_struct (sType, ext, p->pNext) {
+            switch (sType) {
+            case VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES: {
+               VkQueueFamilyGlobalPriorityProperties *priority_props =
                   (VkQueueFamilyGlobalPriorityProperties *)ext;
-            uint32_t priority_index = 0;
+               uint32_t priority_index = 0;
 
-            pvr_queue_global_family_properties->priorities[priority_index++] =
-               VK_QUEUE_GLOBAL_PRIORITY_LOW;
-            pvr_queue_global_family_properties->priorities[priority_index++] =
-               VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
-            pvr_queue_global_family_properties->priorityCount = priority_index;
-            break;
-         }
-         default:
-            vk_debug_ignored_stype(sType);
-            break;
+               priority_props->priorities[priority_index++] =
+                  VK_QUEUE_GLOBAL_PRIORITY_LOW;
+               priority_props->priorities[priority_index++] =
+                  VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
+               priority_props->priorityCount = priority_index;
+               break;
+            }
+            /* Images are the same to every queue family: ownership transfers
+             * do nothing.
+             */
+            case VK_STRUCTURE_TYPE_QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR: {
+               VkQueueFamilyOwnershipTransferPropertiesKHR *transfer_props =
+                  (VkQueueFamilyOwnershipTransferPropertiesKHR *)ext;
+
+               transfer_props->optimalImageTransferToQueueFamilies =
+                  BITFIELD_MASK(ARRAY_SIZE(pvr_queue_family_properties));
+               break;
+            }
+            default:
+               vk_debug_ignored_stype(sType);
+               break;
+            }
          }
       }
    }

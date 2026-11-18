@@ -36,6 +36,7 @@
 #include "pvr_types.h"
 #include "vk_log.h"
 
+struct pvr_device_info;
 struct pvr_winsys;
 struct pvr_winsys_heap;
 struct pvr_winsys_static_data_offsets;
@@ -60,6 +61,13 @@ VkResult pvr_winsys_helper_heap_alloc(struct pvr_winsys_heap *const heap,
                                       uint64_t size,
                                       uint64_t alignment,
                                       struct pvr_winsys_vma *const vma);
+VkResult
+pvr_winsys_helper_heap_alloc_placed(struct pvr_winsys_heap *const heap,
+                                    pvr_dev_addr_t addr,
+                                    bool high,
+                                    uint64_t size,
+                                    uint64_t alignment,
+                                    struct pvr_winsys_vma *const vma_out);
 void pvr_winsys_helper_heap_free(struct pvr_winsys_vma *const vma);
 
 VkResult pvr_winsys_helper_allocate_static_memory(
@@ -78,6 +86,7 @@ void pvr_winsys_helper_free_static_memory(
 
 VkResult
 pvr_winsys_helper_fill_static_memory(struct pvr_winsys *const ws,
+                                     const struct pvr_device_info *dev_info,
                                      struct pvr_winsys_vma *const general_vma,
                                      struct pvr_winsys_vma *const pds_vma,
                                      struct pvr_winsys_vma *const usc_vma);
@@ -144,23 +153,37 @@ pvr_munmap(void *const addr, const size_t len, bool reserve)
    return VK_SUCCESS;
 }
 
-#define pvr_ioctlf(fd, request, arg, error, fmt, args...) \
-   ({                                                     \
-      VkResult _result = VK_SUCCESS;                      \
-      int _ret;                                           \
-                                                          \
-      _ret = drmIoctl(fd, request, arg);                  \
-      if (_ret) {                                         \
-         _ret = errno;                                    \
-         _result = vk_errorf(NULL,                        \
-                             error,                       \
-                             fmt " (errno %d: %s)",       \
-                             ##args,                      \
-                             _ret,                        \
-                             strerror(_ret));             \
-      }                                                   \
-                                                          \
-      _result;                                            \
+/* An ioctl that fails for want of memory gives VK_ERROR_OUT_OF_DEVICE_MEMORY
+ * unless the caller asks for an out of memory error of its own: the other
+ * codes callers pass, such as VK_ERROR_INITIALIZATION_FAILED, are not valid
+ * results of every command that can end up creating kernel objects, e.g.
+ * vkEndCommandBuffer().
+ */
+static inline VkResult pvr_ioctl_error(int err, VkResult error)
+{
+   if (err == ENOMEM && error != VK_ERROR_OUT_OF_HOST_MEMORY)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   return error;
+}
+
+#define pvr_ioctlf(fd, request, arg, error, fmt, args...)     \
+   ({                                                         \
+      VkResult _result = VK_SUCCESS;                          \
+      int _ret;                                               \
+                                                              \
+      _ret = drmIoctl(fd, request, arg);                      \
+      if (_ret) {                                             \
+         _ret = errno;                                        \
+         _result = vk_errorf(NULL,                            \
+                             pvr_ioctl_error(_ret, error),    \
+                             fmt " (errno %d: %s)",           \
+                             ##args,                          \
+                             _ret,                            \
+                             strerror(_ret));                 \
+      }                                                       \
+                                                              \
+      _result;                                                \
    })
 
 #define pvr_ioctl(fd, request, arg, error) \

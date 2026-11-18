@@ -47,6 +47,10 @@ struct pvr_image_plane {
    VkDeviceSize size;
    VkDeviceSize offset;
 
+   /* The plane's own binding, in a disjoint image. */
+   struct pvr_winsys_vma *vma;
+   pvr_dev_addr_t dev_addr;
+
    struct pvr_mip_level mip_levels[14];
 };
 
@@ -61,12 +65,58 @@ struct pvr_image {
 
    enum pvr_memlayout memlayout;
 
+   /* The alignment of what the layout puts in pages: the layers of an array
+    * image, the planes, the compression headers.
+    */
    VkDeviceSize alignment;
    VkDeviceSize total_size;
 
+   /* The alignment of the image's memory offset (VkMemoryRequirements). */
+   VkDeviceSize bind_alignment;
+
    uint8_t plane_count;
    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
+
+   /* Each plane is bound to memory of its own (VK_IMAGE_CREATE_DISJOINT_BIT):
+    * dev_addr is the first plane's, and plane offsets are not used.
+    */
+   bool disjoint;
+
+   /* Frame buffer compression: an image that can be compressed has
+    * fbc_offset bytes of room for the 4-bit compression headers of its 8x8
+    * tiles in front of its data, which the headers end at. It is compressed
+    * (fbc) when bound to a dedicated allocation: no other resource can
+    * overwrite its headers there, which would lock the texture unit up.
+    */
+   bool fbc;
+   uint32_t fbc_offset;
+
+   /* An image created with an explicit layout whose first plane starts
+    * data_offset bytes into the memory it is bound to, as the planes of a
+    * dma-buf imported one by one do: dev_addr is that plane's address, the
+    * plane offsets count from it.
+    */
+   VkDeviceSize data_offset;
 };
+
+VkFormat pvr_image_fbc_raw_format(VkFormat format);
+
+struct pvr_image_view;
+
+bool pvr_device_compresses(const struct pvr_device *device);
+
+bool pvr_render_area_fbc_aligned(const VkRect2D *area,
+                                 const struct pvr_image_view *iview);
+
+/* The address of a plane's first byte. */
+static inline pvr_dev_addr_t pvr_image_plane_dev_addr(const struct pvr_image *image,
+                                                      uint8_t plane)
+{
+   if (image->disjoint)
+      return image->planes[plane].dev_addr;
+
+   return PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[plane].offset);
+}
 
 /* Gets the first plane and asserts we only have one plane. For use in areas
  * where we never want to deal with multiplanar images.
@@ -169,9 +219,9 @@ void pvr_get_image_subresource_layout(const struct pvr_image *image,
                                       const VkImageSubresource *subresource,
                                       VkSubresourceLayout *layout);
 
-void pvr_image_init(struct pvr_device *device,
-                    const VkImageCreateInfo *pCreateInfo,
-                    struct pvr_image *image);
+VkResult pvr_image_init(struct pvr_device *device,
+                        const VkImageCreateInfo *pCreateInfo,
+                        struct pvr_image *image);
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image);
 
 #endif /* PVR_IMAGE_H */

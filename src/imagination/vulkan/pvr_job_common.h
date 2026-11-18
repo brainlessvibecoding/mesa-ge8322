@@ -88,6 +88,9 @@ struct pvr_pbe_surf_params {
 
    bool z_only_render;
    bool down_scale;
+
+   /* Frame buffer compression in 8x8 tiles. */
+   bool fbc;
 };
 
 /**

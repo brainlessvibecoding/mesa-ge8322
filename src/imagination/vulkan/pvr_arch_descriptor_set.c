@@ -9,8 +9,12 @@
 
 #include "vk_descriptor_update_template.h"
 #include "vk_log.h"
+#include "vk_format.h"
+#include "util/half_float.h"
+#include "util/format/u_format.h"
 #include "vk_util.h"
 
+#include "pvr_border.h"
 #include "pvr_buffer.h"
 #include "pvr_csb.h"
 #include "pvr_device.h"
@@ -19,8 +23,20 @@
 #include "pvr_physical_device.h"
 #include "pvr_sampler.h"
 
+/* Null buffer descriptors have a size of 0 and point at the zero page, where
+ * robust buffer access moves loads that are out of bounds.
+ */
+static struct pvr_buffer_descriptor
+null_buffer_descriptor(const struct pvr_device *device)
+{
+   return (struct pvr_buffer_descriptor){
+      .addr = device->null_state.zero_bo->vma->dev_addr.addr,
+   };
+}
+
 static void
-write_buffer(const struct pvr_descriptor_set *set,
+write_buffer(const struct pvr_device *device,
+             const struct pvr_descriptor_set *set,
              const VkDescriptorBufferInfo *buffer_info,
              const struct pvr_descriptor_set_layout_binding *binding,
              uint32_t elem)
@@ -29,7 +45,10 @@ write_buffer(const struct pvr_descriptor_set *set,
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    if (buffer_info->buffer == VK_NULL_HANDLE) {
-      memset(desc_mapping, 0, sizeof(struct pvr_buffer_descriptor));
+      const struct pvr_buffer_descriptor null_desc =
+         null_buffer_descriptor(device);
+
+      memcpy(desc_mapping, &null_desc, sizeof(null_desc));
       return;
    }
 
@@ -50,7 +69,8 @@ write_buffer(const struct pvr_descriptor_set *set,
 }
 
 static void
-write_dynamic_buffer(struct pvr_descriptor_set *set,
+write_dynamic_buffer(const struct pvr_device *device,
+                     struct pvr_descriptor_set *set,
                      const VkDescriptorBufferInfo *buffer_info,
                      const struct pvr_descriptor_set_layout_binding *binding,
                      uint32_t elem)
@@ -61,7 +81,7 @@ write_dynamic_buffer(struct pvr_descriptor_set *set,
       &set->dynamic_buffers[desc_offset];
 
    if (buffer_info->buffer == VK_NULL_HANDLE) {
-      memset(desc_mapping, 0, sizeof(*desc_mapping));
+      *desc_mapping = null_buffer_descriptor(device);
       return;
    }
 
@@ -77,8 +97,19 @@ write_dynamic_buffer(struct pvr_descriptor_set *set,
    desc_mapping->size = range;
 }
 
+/* Bit 2 of each address mode in the second dword of sampler word 0: set for
+ * CLAMP_TO_BORDER.
+ */
+#define PVR_SAMPLER_DW1_BORDER_BITS \
+   (BITFIELD_BIT(43 - 32) | BITFIELD_BIT(46 - 32) | BITFIELD_BIT(58 - 32))
+
+static uint32_t pvr_sampler_word_border_bits(const uint64_t *const word)
+{
+   return (uint32_t)(*word >> 32) & PVR_SAMPLER_DW1_BORDER_BITS;
+}
+
 static void
-write_sampler(const struct pvr_descriptor_set *set,
+write_sampler(struct pvr_descriptor_set *set,
               const VkDescriptorImageInfo *image_info,
               const struct pvr_descriptor_set_layout_binding *binding,
               uint32_t elem)
@@ -97,10 +128,170 @@ write_sampler(const struct pvr_descriptor_set *set,
 
    struct pvr_sampler_descriptor sampler_desc = sampler->descriptor;
    memcpy(desc_mapping, &sampler_desc, sizeof(sampler_desc));
+
+   if (pvr_sampler_word_border_bits(&sampler_desc.words[0]))
+      set->border_sampler = true;
+}
+
+/* Points the sampler words of a descriptor at another entry of the border
+ * color table.
+ */
+static void pvr_sampler_word_set_border_color_index(uint64_t *const word,
+                                                     const uint32_t index)
+{
+   struct ROGUE_TEXSTATE_SAMPLER_WORD0 word0;
+
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(word, &word0);
+   word0.bordercolor_index = index;
+   ROGUE_TEXSTATE_SAMPLER_WORD0_pack(word, &word0);
+}
+
+/* The texture unit finds the header of a compressed tile from the texel's
+ * coordinates before it applies a border address mode: outside a compressed
+ * image it reads memory below the image's headers, which gives 0 instead of
+ * the border colour and can fault. A sampler meets a compressed image clamped
+ * to its edge instead.
+ */
+static uint32_t pvr_sampler_word_clamp_border_to_edge(uint64_t *const word)
+{
+   const uint32_t border_bits = pvr_sampler_word_border_bits(word);
+   struct ROGUE_TEXSTATE_SAMPLER_WORD0 word0;
+
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(word, &word0);
+
+   if (word0.addrmode_u == ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER)
+      word0.addrmode_u = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+   if (word0.addrmode_v == ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER)
+      word0.addrmode_v = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+   if (word0.addrmode_w == ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER)
+      word0.addrmode_w = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+
+   ROGUE_TEXSTATE_SAMPLER_WORD0_pack(word, &word0);
+
+   return border_bits;
+}
+
+/* The border colour as an image view of a compressed image reads it: converted
+ * to the view's format and back, as the texture unit reads it from the border
+ * table in that format, and swizzled as texels are. The shader variant that
+ * mixes in the border colour of compressed images takes it from the meta
+ * words of the combined image sampler, in half floats.
+ */
+static void pvr_fbc_border_colour(const struct pvr_sampler *sampler,
+                                  const struct pvr_image_view *image_view,
+                                  uint32_t meta[static 2])
+{
+   const enum pipe_format format =
+      vk_format_to_pipe_format(image_view->vk.view_format);
+   const VkComponentSwizzle swizzle[4] = {
+      image_view->vk.swizzle.r,
+      image_view->vk.swizzle.g,
+      image_view->vk.swizzle.b,
+      image_view->vk.swizzle.a,
+   };
+   uint8_t packed[16] = { 0 };
+   float colour[4];
+   float read[4];
+
+   util_format_pack_rgba(format,
+                         packed,
+                         sampler->vk.border_color_value.float32,
+                         1);
+   util_format_unpack_rgba(format, read, packed, 1);
+
+   for (unsigned c = 0; c < 4; c++) {
+      switch (swizzle[c]) {
+      case VK_COMPONENT_SWIZZLE_ZERO:
+         colour[c] = 0.0f;
+         break;
+      case VK_COMPONENT_SWIZZLE_ONE:
+         colour[c] = 1.0f;
+         break;
+      default:
+         colour[c] = read[swizzle[c] - VK_COMPONENT_SWIZZLE_R];
+         break;
+      }
+   }
+
+   meta[0] = _mesa_float_to_half(colour[0]) |
+             ((uint32_t)_mesa_float_to_half(colour[1]) << 16);
+   meta[1] = _mesa_float_to_half(colour[2]) |
+             ((uint32_t)_mesa_float_to_half(colour[3]) << 16);
+}
+
+/* The error of the border colour that the border table holds for an image
+ * view whose format keeps it roughly: the colour as the view would read it
+ * from the same format without compression, less what it reads from the
+ * table, both swizzled as texels are. The shader variant that mixes in border
+ * colours adds it to the part of the sample outside the image. False where
+ * there is none.
+ */
+static bool pvr_border_colour_error(const struct pvr_device *device,
+                                    const struct pvr_sampler *sampler,
+                                    const struct pvr_image_view *image_view,
+                                    uint32_t meta[static 2])
+{
+   const VkFormat view_format = image_view->vk.view_format;
+   const float *const colour = sampler->vk.border_color_value.float32;
+   const VkComponentSwizzle swizzle[4] = {
+      image_view->vk.swizzle.r,
+      image_view->vk.swizzle.g,
+      image_view->vk.swizzle.b,
+      image_view->vk.swizzle.a,
+   };
+   const bool is_srgb = vk_format_is_srgb(view_format);
+   enum pipe_format format;
+   uint8_t packed[16] = { 0 };
+   float exact[4];
+   float read[4];
+   bool error = false;
+
+   if (!pvr_arch_border_color_read_rough(&device->pdevice->dev_info,
+                                         view_format,
+                                         colour,
+                                         read)) {
+      return false;
+   }
+
+   if (view_format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK ||
+       view_format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK) {
+      format = is_srgb ? PIPE_FORMAT_R8G8B8_SRGB : PIPE_FORMAT_R8G8B8_UNORM;
+   } else {
+      format = is_srgb ? PIPE_FORMAT_R8G8B8A8_SRGB : PIPE_FORMAT_R8G8B8A8_UNORM;
+   }
+
+   util_format_pack_rgba(format, packed, colour, 1);
+   util_format_unpack_rgba(format, exact, packed, 1);
+
+   uint16_t halves[4];
+   for (unsigned c = 0; c < 4; c++) {
+      float diff;
+
+      switch (swizzle[c]) {
+      case VK_COMPONENT_SWIZZLE_ZERO:
+      case VK_COMPONENT_SWIZZLE_ONE:
+         diff = 0.0f;
+         break;
+      default:
+         diff = exact[swizzle[c] - VK_COMPONENT_SWIZZLE_R] -
+                read[swizzle[c] - VK_COMPONENT_SWIZZLE_R];
+         break;
+      }
+
+      halves[c] = _mesa_float_to_half(diff);
+      if (halves[c] & 0x7fff)
+         error = true;
+   }
+
+   meta[0] = halves[0] | ((uint32_t)halves[1] << 16);
+   meta[1] = halves[2] | ((uint32_t)halves[3] << 16);
+
+   return error;
 }
 
 static void
-write_image_sampler(const struct pvr_descriptor_set *set,
+write_image_sampler(const struct pvr_device *device,
+                    struct pvr_descriptor_set *set,
                     const VkDescriptorImageInfo *image_info,
                     const struct pvr_descriptor_set_layout_binding *binding,
                     uint32_t elem)
@@ -120,7 +311,10 @@ write_image_sampler(const struct pvr_descriptor_set *set,
 
    image_sampler_desc.sampler = sampler->descriptor;
 
-   if (image_info->imageView != VK_NULL_HANDLE) {
+   if (image_info->imageView == VK_NULL_HANDLE) {
+      image_sampler_desc.image = device->null_state.image;
+      image_sampler_desc.sampler = device->null_state.sampler;
+   } else {
       VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
       image_sampler_desc.image =
          image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
@@ -140,13 +334,68 @@ write_image_sampler(const struct pvr_descriptor_set *set,
                image_view->sampler_words[i];
          }
       }
+
+      const uint32_t border_color_index =
+         pvr_border_color_table_index_for_view(
+            sampler->border_color_table_index,
+            image_view->vk.format);
+
+      if (border_color_index != sampler->border_color_table_index) {
+         pvr_sampler_word_set_border_color_index(
+            &image_sampler_desc.sampler.words[0],
+            border_color_index);
+         pvr_sampler_word_set_border_color_index(
+            &image_sampler_desc.sampler.gather_words[0],
+            border_color_index);
+      }
+
+      if (pvr_sampler_word_border_bits(&image_sampler_desc.sampler.words[0]))
+         set->border_sampler = true;
+
+      if (vk_to_pvr_image(image_view->vk.image)->fbc) {
+         /* The shader variant that mixes in the border colour restores the
+          * border modes from the bits that were changed.
+          */
+         const uint32_t border_bits = pvr_sampler_word_clamp_border_to_edge(
+            &image_sampler_desc.sampler.words[0]);
+         pvr_sampler_word_clamp_border_to_edge(
+            &image_sampler_desc.sampler.gather_words[0]);
+
+         image_sampler_desc.sampler.meta[PCO_SAMPLER_META_FBC_BORDER] =
+            border_bits;
+         if (border_bits) {
+            pvr_fbc_border_colour(
+               sampler,
+               image_view,
+               &image_sampler_desc.sampler.meta[PCO_SAMPLER_META_FBC_BORDER_RG]);
+         }
+         set->fbc_image = true;
+         if (border_bits)
+            set->fbc_border = true;
+      } else if (image_view->vk.level_count == 1 || sampler->base_level_only) {
+         /* The variant's footprint is that of the view's base level. */
+         const uint32_t border_bits =
+            pvr_sampler_word_border_bits(&image_sampler_desc.sampler.words[0]);
+
+         if (border_bits && pvr_border_colour_error(
+                               device,
+                               sampler,
+                               image_view,
+                               &image_sampler_desc.sampler
+                                   .meta[PCO_SAMPLER_META_FBC_BORDER_RG])) {
+            image_sampler_desc.sampler.meta[PCO_SAMPLER_META_FBC_BORDER] =
+               border_bits | PCO_SAMPLER_FBC_BORDER_ADD;
+            set->fbc_border = true;
+         }
+      }
    }
 
    memcpy(desc_mapping, &image_sampler_desc, sizeof(image_sampler_desc));
 }
 
 static void
-write_input_attachment(const struct pvr_descriptor_set *set,
+write_input_attachment(const struct pvr_device *device,
+                       const struct pvr_descriptor_set *set,
                        const VkDescriptorImageInfo *image_info,
                        const struct pvr_descriptor_set_layout_binding *binding,
                        uint32_t elem)
@@ -156,6 +405,13 @@ write_input_attachment(const struct pvr_descriptor_set *set,
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
+   if (!image_view) {
+      memcpy(desc_mapping,
+             &device->null_state.image,
+             sizeof(device->null_state.image));
+      return;
+   }
+
    struct pvr_image_descriptor image_desc =
       image_view->image_state[PVR_TEXTURE_STATE_ATTACHMENT];
 
@@ -163,7 +419,8 @@ write_input_attachment(const struct pvr_descriptor_set *set,
 }
 
 static void
-write_sampled_image(const struct pvr_descriptor_set *set,
+write_sampled_image(const struct pvr_device *device,
+                    struct pvr_descriptor_set *set,
                     const VkDescriptorImageInfo *image_info,
                     const struct pvr_descriptor_set_layout_binding *binding,
                     uint32_t elem,
@@ -174,6 +431,13 @@ write_sampled_image(const struct pvr_descriptor_set *set,
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
+   if (!image_view) {
+      memcpy(desc_mapping,
+             &device->null_state.image,
+             sizeof(device->null_state.image));
+      return;
+   }
+
    struct pvr_image_descriptor sampled_image_desc =
       image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
 
@@ -181,6 +445,21 @@ write_sampled_image(const struct pvr_descriptor_set *set,
    assert(!image_view->sampler_words[0] && !image_view->sampler_words[1]);
 
    memcpy(desc_mapping, &sampled_image_desc, sizeof(sampled_image_desc));
+
+   if (vk_to_pvr_image(image_view->vk.image)->fbc)
+      set->fbc_image = true;
+}
+
+/* Null storage images and texel buffers are zeros but for the marker of
+ * null descriptors in their metadata.
+ */
+static void write_null_image_descriptor(void *desc_mapping)
+{
+   const struct pvr_image_descriptor null_desc = {
+      .meta[PCO_IMAGE_META_Z_SLICE] = PCO_IMAGE_META_Z_SLICE_NULL,
+   };
+
+   memcpy(desc_mapping, &null_desc, sizeof(null_desc));
 }
 
 static void
@@ -194,7 +473,7 @@ write_storage_image(const struct pvr_descriptor_set *set,
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    if (image_info->imageView == VK_NULL_HANDLE) {
-      memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
+      write_null_image_descriptor(desc_mapping);
       return;
    }
 
@@ -232,7 +511,7 @@ write_buffer_view(const struct pvr_descriptor_set *set,
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    if (_buffer_view == VK_NULL_HANDLE) {
-      memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
+      write_null_image_descriptor(desc_mapping);
       return;
    }
 
@@ -323,7 +602,8 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_buffer(set,
+            write_buffer(device,
+                         set,
                          &write->pBufferInfo[j],
                          binding,
                          write->dstArrayElement + j);
@@ -333,7 +613,8 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_dynamic_buffer(set,
+            write_dynamic_buffer(device,
+                                 set,
                                  &write->pBufferInfo[j],
                                  binding,
                                  write->dstArrayElement + j);
@@ -351,7 +632,8 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
 
       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_image_sampler(set,
+            write_image_sampler(device,
+                                set,
                                 &write->pImageInfo[j],
                                 binding,
                                 write->dstArrayElement + j);
@@ -360,7 +642,8 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
 
       case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_sampled_image(set,
+            write_sampled_image(device,
+                                set,
                                 &write->pImageInfo[j],
                                 binding,
                                 write->dstArrayElement + j,
@@ -393,7 +676,8 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
 
       case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_input_attachment(set,
+            write_input_attachment(device,
+                                   set,
                                    &write->pImageInfo[j],
                                    binding,
                                    write->dstArrayElement + j);
@@ -423,6 +707,11 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
       const struct pvr_descriptor_set_layout_binding *src_binding;
       const struct pvr_descriptor_set_layout_binding *dst_binding;
 
+      /* The copied descriptors may need the border variant as they did. */
+      dst_set->fbc_border |= src_set->fbc_border;
+      dst_set->fbc_image |= src_set->fbc_image;
+      dst_set->border_sampler |= src_set->border_sampler;
+
       assert(copy->srcBinding < src_layout->binding_count);
       assert(copy->dstBinding < dst_layout->binding_count);
       src_binding = &src_layout->bindings[copy->srcBinding];
@@ -432,11 +721,13 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
          vk_debug_ignored_stype(sType);
       }
 
-      assert(src_binding->stage_flags == dst_binding->stage_flags);
-      if (!src_binding->stage_flags)
+      if (!dst_binding->stage_flags)
          continue;
 
-      assert(src_binding->stride == dst_binding->stride);
+      /* A mutable descriptor and one of the type it holds have different
+       * strides; the descriptor is at the start of both.
+       */
+      const unsigned copy_size = MIN2(src_binding->stride, dst_binding->stride);
 
       if (vk_descriptor_type_is_dynamic(src_binding->type)) {
          const unsigned src_desc_offset =
@@ -465,7 +756,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
             void *dst_desc_mapping =
                (uint8_t *)dst_set->mapping + dst_desc_offset;
 
-            memcpy(dst_desc_mapping, src_desc_mapping, src_binding->stride);
+            memcpy(dst_desc_mapping, src_desc_mapping, copy_size);
          }
       }
    }
@@ -501,7 +792,11 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
             const VkDescriptorBufferInfo *info =
                (const VkDescriptorBufferInfo *)(data + j * entry->stride);
 
-            write_buffer(set, info, layout_binding, entry->array_element + j);
+            write_buffer(device,
+                         set,
+                         info,
+                         layout_binding,
+                         entry->array_element + j);
          }
          break;
 
@@ -511,7 +806,8 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
             const VkDescriptorBufferInfo *info =
                (const VkDescriptorBufferInfo *)(data + j * entry->stride);
 
-            write_dynamic_buffer(set,
+            write_dynamic_buffer(device,
+                                 set,
                                  info,
                                  layout_binding,
                                  entry->array_element + j);
@@ -532,7 +828,8 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
             const VkDescriptorImageInfo *info =
                (const VkDescriptorImageInfo *)(data + j * entry->stride);
 
-            write_image_sampler(set,
+            write_image_sampler(device,
+                                set,
                                 info,
                                 layout_binding,
                                 entry->array_element + j);
@@ -544,7 +841,8 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
             const VkDescriptorImageInfo *info =
                (const VkDescriptorImageInfo *)(data + j * entry->stride);
 
-            write_sampled_image(set,
+            write_sampled_image(device,
+                                set,
                                 info,
                                 layout_binding,
                                 entry->array_element + j,
@@ -586,7 +884,8 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
             const VkDescriptorImageInfo *info =
                (const VkDescriptorImageInfo *)(data + j * entry->stride);
 
-            write_input_attachment(set,
+            write_input_attachment(device,
+                                   set,
                                    info,
                                    layout_binding,
                                    entry->array_element + j);
@@ -611,12 +910,13 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
 }
 
 void PVR_PER_ARCH(push_descriptor_set_update)(
+   const struct pvr_device *device,
    struct pvr_push_descriptor_set *push_set,
    struct pvr_descriptor_set_layout *layout,
    uint32_t descriptorWriteCount,
-   const VkWriteDescriptorSet *pDescriptorWrites,
-   const struct pvr_device_info *dev_info)
+   const VkWriteDescriptorSet *pDescriptorWrites)
 {
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    push_set->layout = layout;
    size_t set_size = sizeof(struct pvr_descriptor_set) + sizeof(struct pvr_buffer_descriptor);
    struct pvr_descriptor_set *set = (struct pvr_descriptor_set *)alloca(set_size);
@@ -644,7 +944,8 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_buffer(set,
+            write_buffer(device,
+                         set,
                          &write->pBufferInfo[j],
                          binding,
                          write->dstArrayElement + j);
@@ -654,7 +955,8 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_dynamic_buffer(set,
+            write_dynamic_buffer(device,
+                                 set,
                                  &write->pBufferInfo[j],
                                  binding,
                                  write->dstArrayElement + j);
@@ -672,7 +974,8 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
 
       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_image_sampler(set,
+            write_image_sampler(device,
+                                set,
                                 &write->pImageInfo[j],
                                 binding,
                                 write->dstArrayElement + j);
@@ -681,7 +984,8 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
 
       case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_sampled_image(set,
+            write_sampled_image(device,
+                                set,
                                 &write->pImageInfo[j],
                                 binding,
                                 write->dstArrayElement + j,
@@ -714,7 +1018,8 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
 
       case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_input_attachment(set,
+            write_input_attachment(device,
+                                   set,
                                    &write->pImageInfo[j],
                                    binding,
                                    write->dstArrayElement + j);
@@ -725,14 +1030,20 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
          UNREACHABLE("Unknown descriptor type");
       }
    }
+
+   /* The flags stay with the set the cmd buffer binds. */
+   push_set->instantiate_set.fbc_border |= set->fbc_border;
+   push_set->instantiate_set.fbc_image |= set->fbc_image;
+   push_set->instantiate_set.border_sampler |= set->border_sampler;
 }
 
 void PVR_PER_ARCH(push_descriptor_set_update_template)(
+   const struct pvr_device *device,
    struct pvr_push_descriptor_set *push_set,
    struct pvr_descriptor_set_layout *layout,
-   const VkPushDescriptorSetWithTemplateInfoKHR *info,
-   const struct pvr_device_info *dev_info)
+   const VkPushDescriptorSetWithTemplateInfoKHR *info)
 {
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    const void *pData = info->pData;
    VK_FROM_HANDLE(vk_descriptor_update_template,
                   template,
@@ -760,7 +1071,11 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
             const VkDescriptorBufferInfo *info =
                (const VkDescriptorBufferInfo *)(data + j * entry->stride);
 
-            write_buffer(set, info, layout_binding, entry->array_element + j);
+            write_buffer(device,
+                         set,
+                         info,
+                         layout_binding,
+                         entry->array_element + j);
          }
          break;
 
@@ -770,7 +1085,8 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
             const VkDescriptorBufferInfo *info =
                (const VkDescriptorBufferInfo *)(data + j * entry->stride);
 
-            write_dynamic_buffer(set,
+            write_dynamic_buffer(device,
+                                 set,
                                  info,
                                  layout_binding,
                                  entry->array_element + j);
@@ -791,7 +1107,8 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
             const VkDescriptorImageInfo *info =
                (const VkDescriptorImageInfo *)(data + j * entry->stride);
 
-            write_image_sampler(set,
+            write_image_sampler(device,
+                                set,
                                 info,
                                 layout_binding,
                                 entry->array_element + j);
@@ -803,7 +1120,8 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
             const VkDescriptorImageInfo *info =
                (const VkDescriptorImageInfo *)(data + j * entry->stride);
 
-            write_sampled_image(set,
+            write_sampled_image(device,
+                                set,
                                 info,
                                 layout_binding,
                                 entry->array_element + j,
@@ -845,7 +1163,8 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
             const VkDescriptorImageInfo *info =
                (const VkDescriptorImageInfo *)(data + j * entry->stride);
 
-            write_input_attachment(set,
+            write_input_attachment(device,
+                                   set,
                                    info,
                                    layout_binding,
                                    entry->array_element + j);
@@ -856,4 +1175,9 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
          UNREACHABLE("Unknown descriptor type");
       }
    }
+
+   /* The flags stay with the set the cmd buffer binds. */
+   push_set->instantiate_set.fbc_border |= set->fbc_border;
+   push_set->instantiate_set.fbc_image |= set->fbc_image;
+   push_set->instantiate_set.border_sampler |= set->border_sampler;
 }

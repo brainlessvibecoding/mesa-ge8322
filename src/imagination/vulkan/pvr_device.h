@@ -54,10 +54,34 @@ struct pvr_compute_query_shader {
    struct pvr_pds_upload pds_sec_code;
 };
 
+/* The kernels of emulated tessellation. */
+enum pvr_tess_program {
+   PVR_TESS_PROGRAM_ISOLINE,
+   PVR_TESS_PROGRAM_TRI,
+   PVR_TESS_PROGRAM_QUAD,
+   PVR_TESS_PROGRAM_PREFIX_RUNS,
+   PVR_TESS_PROGRAM_PREFIX_SUM,
+   PVR_TESS_PROGRAM_PREFIX_FIXUP,
+   PVR_TESS_PROGRAM_HEAP_RESET,
+   PVR_TESS_PROGRAM_SETUP_INDIRECT,
+   PVR_TESS_PROGRAM_COUNT,
+};
+
+/* The buffers that the tessellation heap can grow by. */
+#define PVR_TESS_HEAP_CHUNKS 3U
+
 struct pvr_device {
    struct vk_device vk;
    struct pvr_instance *instance;
    struct pvr_physical_device *pdevice;
+
+   /* The mappings of imported buffers, which the memories that import the
+    * same buffer share (struct pvr_imported_map, by buffer): GTK 4 imports
+    * each frame of WebKit's into memory of its own while the frame before is
+    * still imported.
+    */
+   simple_mtx_t imported_maps_mtx;
+   struct hash_table *imported_maps;
 
    struct pvr_winsys *ws;
    struct pvr_winsys_heaps heaps;
@@ -77,6 +101,12 @@ struct pvr_device {
 
    uint64_t input_attachment_sampler;
 
+   /* Whether a sampler with a border address mode was made: from then on,
+    * pipelines also build the fragment shader that mixes in the border colour
+    * of compressed images.
+    */
+   bool border_samplers;
+
    struct pvr_pds_upload pds_compute_fence_program;
    struct pvr_pds_upload pds_compute_empty_program;
 
@@ -85,7 +115,46 @@ struct pvr_device {
    struct pvr_compute_query_shader reset_queries_shader;
    struct pvr_compute_query_shader copy_results_shader;
 
+   /* Emulated tessellation: its kernels, and the heap that its domain points
+    * and indices are allocated from, made at the first draw that needs them.
+    * The heap's header (a struct poly_heap, then a struct pvr_tess_heap_ext)
+    * is mapped; its memory has the addresses of the largest size it can grow
+    * to and the sink behind, and chunks back the first size bytes of them and
+    * a sink.
+    */
+   struct {
+      simple_mtx_t mtx;
+      bool initialized;
+      struct pvr_compute_query_shader programs[PVR_TESS_PROGRAM_COUNT];
+      struct pvr_bo *header;
+      struct pvr_winsys_vma *vma;
+      struct {
+         struct pvr_winsys_bo *bo;
+         uint64_t size;
+      } chunks[PVR_TESS_HEAP_CHUNKS];
+      uint32_t chunk_count;
+      uint32_t size;
+      /* ws->job_submit_tickets when the last chunk was mapped: renders see the
+       * size it gives once a job submission with a later ticket succeeded.
+       */
+      uint32_t mapped_at;
+      /* A size whose chunk could not be made, and ws->job_submit_tickets
+       * then: it is tried again some submissions later only.
+       */
+      uint32_t failed_size;
+      uint32_t failed_at;
+
+      /* The queues of the graphics family share the heap. queue_mtx is held
+       * while a render that resets it is submitted, and last_queue is the
+       * queue of the last such render.
+       */
+      simple_mtx_t queue_mtx;
+      struct pvr_queue *last_queue;
+   } tess;
+
    struct pvr_suballocator suballoc_general;
+   /* The segments of control streams (struct pvr_csb). */
+   struct pvr_suballocator suballoc_csb;
    struct pvr_suballocator suballoc_pds;
    struct pvr_suballocator suballoc_transfer;
    struct pvr_suballocator suballoc_usc;
@@ -144,6 +213,14 @@ struct pvr_device {
    struct {
       struct pvr_bo *zero_bo;
       struct pvr_bo *null_bo;
+
+      /* Null sampled images: a texture of one texel in the zero page read
+       * through a swizzle of zeros, and for combined image samplers a sampler
+       * that clamps to its edge, so samples through them give zero without
+       * a check in the shader.
+       */
+      struct pvr_image_descriptor image;
+      struct pvr_sampler_descriptor sampler;
    } null_state;
 
    struct pvr_border_color_table *border_color_table;
@@ -158,7 +235,11 @@ struct pvr_device {
    struct {
       pdsc_program *set_view_index;
       struct pvr_pds_upload set_view_index_code;
-      struct pvr_pds_upload set_view_index_data[PVR_MAX_MULTIVIEW];
+      /* One per view of a multiview render, or per layer of a layered one
+       * (pvr_sub_cmd_gfx::layered).
+       */
+      struct pvr_pds_upload
+         set_view_index_data[MAX2(PVR_MAX_MULTIVIEW, PVR_MAX_RENDER_LAYERS)];
 
       pdsc_program *compute_shader;
       struct pvr_pds_upload compute_shader_code;
@@ -171,8 +252,51 @@ struct pvr_device {
       pdsc_program *xfb_query_end;
    } pdsc_precomp_programs;
 
-   simple_mtx_t rs_mtx;
-   struct list_head render_states;
+   /* Render states of framebuffers and dynamic renders, by what they are
+    * built from: setting one up builds end-of-tile and background programs
+    * for partial renders, while the framebuffers of a render pass and a size,
+    * and the dynamic renders of the same size and outputs, can share one.
+    */
+   struct {
+      simple_mtx_t mtx;
+      struct hash_table *states;
+      /* States no framebuffer or command buffer holds, the least recently
+       * used first, and the size of their scratch buffers for partial renders.
+       */
+      struct list_head unused;
+      uint32_t unused_count;
+      uint64_t unused_scratch_size;
+   } render_states;
+
+   /* Render target sets by size (struct pvr_render_target_set), and the sets
+    * no render state holds, the least recently used first.
+    */
+   struct {
+      simple_mtx_t mtx;
+      struct hash_table *sets;
+      struct list_head unused;
+      uint32_t unused_count;
+   } render_target_sets;
+
+   /* The last pvr_render_pass::id handed out. */
+   uint64_t render_pass_id;
+
+   /* End-of-tile programs of graphics jobs, by what they are built from: a
+    * job building its own costs a compile, while jobs writing the same render
+    * targets can share one.
+    */
+   struct {
+      simple_mtx_t mtx;
+      struct hash_table *programs;
+   } eot_cache;
+
+   /* Programs of the load ops of dynamic renders, by what they are built
+    * from, for the same reason.
+    */
+   struct {
+      simple_mtx_t mtx;
+      struct hash_table *programs;
+   } load_op_cache;
 
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
@@ -181,6 +305,35 @@ struct pvr_device {
 struct pvr_device_memory {
    struct vk_device_memory vk;
    struct pvr_winsys_bo *bo;
+
+   /* Mapped cached on the CPU: flushes and invalidations keep it in step. */
+   bool cpu_cached;
+
+   /* Whether the application has the memory mapped, and at an address it
+    * placed. The buffer object's mapping can outlast the application's.
+    */
+   bool host_mapped;
+   bool map_placed;
+
+   /* The memory mapped whole into the general heap, by the first buffer or
+    * image bound to it there; those bound later take their addresses in it.
+    */
+   simple_mtx_t vma_mtx;
+   struct pvr_winsys_vma *vma;
+   pvr_dev_addr_t dev_addr;
+
+   /* For buffer device address capture and replay: the mapping is made when
+    * the memory is allocated, at capture_addr where the replay gives one,
+    * otherwise from the top of the heap.
+    */
+   bool capture_replay;
+   pvr_dev_addr_t capture_addr;
+
+   /* The mapping in the window for compressed images, made when the first
+    * of them is bound to the memory.
+    */
+   struct pvr_winsys_vma *fbc_vma;
+   pvr_dev_addr_t fbc_dev_addr;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,
@@ -205,6 +358,7 @@ static inline void pvr_device_free_tile_buffer_state(struct pvr_device *device)
 }
 
 VkResult pvr_bind_memory(struct pvr_device *device,
+                         struct pvr_winsys_heap *heap,
                          struct pvr_device_memory *mem,
                          VkDeviceSize offset,
                          VkDeviceSize size,
@@ -233,15 +387,6 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
                             size_t code_size,
                             uint64_t code_alignment,
                             struct pvr_suballoc_bo **const pvr_bo_out);
-
-void pvr_rstate_entry_add(struct pvr_device *device,
-                          struct pvr_render_state *rstate);
-
-void pvr_rstate_entry_remove(struct pvr_device *device,
-                             const struct pvr_render_state *rstate);
-
-void pvr_render_targets_fini(struct pvr_render_target *render_targets,
-                             uint32_t render_targets_count);
 
 #ifdef PVR_PER_ARCH
 

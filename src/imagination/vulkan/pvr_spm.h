@@ -47,7 +47,6 @@
 #include "pvr_macros.h"
 #include "util/simple_mtx.h"
 
-struct pvr_bo;
 struct pvr_device;
 struct pvr_framebuffer;
 struct pvr_render_pass;
@@ -75,7 +74,7 @@ struct pvr_spm_eot_state {
 };
 
 struct pvr_spm_bgobj_state {
-   struct pvr_bo *consts_buffer;
+   struct pvr_suballoc_bo *consts_buffer;
 
    /* TODO: Make this struct pvr_pds_upload? */
    struct pvr_suballoc_bo *pds_texture_data_upload;

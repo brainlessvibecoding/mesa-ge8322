@@ -44,6 +44,7 @@
 #include "util/list.h"
 #include "util/log.h"
 #include "util/macros.h"
+#include "util/mesa-blake3.h"
 #include "util/vma.h"
 #include "vk_alloc.h"
 #include "vk_descriptor_update_template.h"
@@ -110,6 +111,63 @@ static unsigned pvr_descriptor_size(VkDescriptorType type)
                 vk_DescriptorType_to_str(type));
       UNREACHABLE("");
    }
+}
+
+/* A mutable descriptor takes the room of the largest type it may hold, the
+ * types of its list or, without one, any type a mutable descriptor may be.
+ */
+static unsigned
+pvr_mutable_descriptor_size(const VkMutableDescriptorTypeListEXT *list)
+{
+   static const VkDescriptorType any_type[] = {
+      VK_DESCRIPTOR_TYPE_SAMPLER,
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+   };
+   const VkDescriptorType *types = any_type;
+   uint32_t type_count = ARRAY_SIZE(any_type);
+   unsigned size = 0;
+
+   if (list && list->descriptorTypeCount) {
+      types = list->pDescriptorTypes;
+      type_count = list->descriptorTypeCount;
+   }
+
+   for (uint32_t i = 0; i < type_count; i++)
+      size = MAX2(size, pvr_descriptor_size(types[i]));
+
+   return size;
+}
+
+static const VkMutableDescriptorTypeListEXT *
+pvr_mutable_type_list(const VkMutableDescriptorTypeCreateInfoEXT *info,
+                      uint32_t index)
+{
+   if (!info || index >= info->mutableDescriptorTypeListCount)
+      return NULL;
+
+   return &info->pMutableDescriptorTypeLists[index];
+}
+
+/* The types a mutable descriptor may hold: pco finds the sampler of a
+ * combined image sampler from the type of its binding.
+ */
+static bool
+pvr_mutable_type_list_supported(const VkMutableDescriptorTypeListEXT *list)
+{
+   for (uint32_t i = 0; list && i < list->descriptorTypeCount; i++) {
+      if (list->pDescriptorTypes[i] ==
+          VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+         return false;
+   }
+
+   return true;
 }
 
 VkResult pvr_CreateDescriptorSetLayout(
@@ -183,7 +241,12 @@ VkResult pvr_CreateDescriptorSetLayout(
       struct pvr_descriptor_set_layout_binding *layout_binding =
          &layout_bindings[binding->binding];
 
-      layout_binding->stride = pvr_descriptor_size(binding->descriptorType);
+      if (binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+         layout_binding->stride =
+            pvr_mutable_descriptor_size(&sorted->mutable_type_lists[b]);
+      } else {
+         layout_binding->stride = pvr_descriptor_size(binding->descriptorType);
+      }
 
       if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
          layout_binding->offset = ~0;
@@ -221,6 +284,46 @@ VkResult pvr_CreateDescriptorSetLayout(
    }
 
    assert(dynamic_buffer_count == dynamic_buffer_idx);
+
+   struct mesa_blake3 blake3_ctx;
+   _mesa_blake3_init(&blake3_ctx);
+
+#define BLAKE3_UPDATE_VALUE(x) _mesa_blake3_update(&blake3_ctx, &(x), sizeof(x))
+   BLAKE3_UPDATE_VALUE(layout->flags);
+   BLAKE3_UPDATE_VALUE(layout->descriptor_count);
+   BLAKE3_UPDATE_VALUE(layout->dynamic_buffer_count);
+   BLAKE3_UPDATE_VALUE(layout->binding_count);
+   BLAKE3_UPDATE_VALUE(layout->stage_flags);
+   BLAKE3_UPDATE_VALUE(layout->size);
+
+   for (uint32_t b = 0; b < layout->binding_count; b++) {
+      const struct pvr_descriptor_set_layout_binding *layout_binding =
+         &layout->bindings[b];
+
+      BLAKE3_UPDATE_VALUE(layout_binding->type);
+      BLAKE3_UPDATE_VALUE(layout_binding->flags);
+      BLAKE3_UPDATE_VALUE(layout_binding->stage_flags);
+      BLAKE3_UPDATE_VALUE(layout_binding->descriptor_count);
+      BLAKE3_UPDATE_VALUE(layout_binding->immutable_sampler_count);
+      BLAKE3_UPDATE_VALUE(layout_binding->offset);
+      BLAKE3_UPDATE_VALUE(layout_binding->dynamic_buffer_idx);
+      BLAKE3_UPDATE_VALUE(layout_binding->stride);
+
+      /* Of immutable samplers, only their Y'CbCr conversions are lowered into
+       * the shaders.
+       */
+      for (uint32_t s = 0; s < layout_binding->immutable_sampler_count; s++) {
+         const struct pvr_sampler *sampler =
+            layout_binding->immutable_samplers[s];
+
+         if (sampler && sampler->vk.ycbcr_conversion)
+            BLAKE3_UPDATE_VALUE(sampler->vk.ycbcr_conversion->state);
+      }
+   }
+#undef BLAKE3_UPDATE_VALUE
+
+   _mesa_blake3_final(&blake3_ctx, layout->vk.blake3);
+
 
    vk_destroy_sorted_bindings(&device->vk, pAllocator, sorted);
 
@@ -264,6 +367,10 @@ VkResult pvr_CreateDescriptorPool(VkDevice _device,
 
    list_inithead(&pool->desc_sets);
 
+   const VkMutableDescriptorTypeCreateInfoEXT *mutable_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
+
    if (pCreateInfo->maxSets > 0) {
       for (uint32_t i = 0; i < pCreateInfo->poolSizeCount; i++) {
          const VkDescriptorType type = pCreateInfo->pPoolSizes[i].type;
@@ -273,7 +380,13 @@ VkResult pvr_CreateDescriptorPool(VkDevice _device,
          if (vk_descriptor_type_is_dynamic(type))
             continue;
 
-         bo_size += descriptor_count * pvr_descriptor_size(type);
+         if (type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+            bo_size +=
+               descriptor_count * pvr_mutable_descriptor_size(
+                                     pvr_mutable_type_list(mutable_info, i));
+         } else {
+            bo_size += descriptor_count * pvr_descriptor_size(type);
+         }
       }
    }
 
@@ -500,10 +613,23 @@ void pvr_GetDescriptorSetLayoutSupport(
    const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
    VkDescriptorSetLayoutSupport *pSupport)
 {
+   const VkMutableDescriptorTypeCreateInfoEXT *mutable_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
    uint32_t descriptor_count = 0;
+   bool supported = true;
 
-   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
       descriptor_count += pCreateInfo->pBindings[i].descriptorCount;
 
-   pSupport->supported = descriptor_count <= PVR_MAX_DESCRIPTORS_PER_SET;
+      if (pCreateInfo->pBindings[i].descriptorType ==
+             VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+          !pvr_mutable_type_list_supported(
+             pvr_mutable_type_list(mutable_info, i))) {
+         supported = false;
+      }
+   }
+
+   pSupport->supported = supported &&
+                         descriptor_count <= PVR_MAX_DESCRIPTORS_PER_SET;
 }

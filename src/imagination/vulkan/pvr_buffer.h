@@ -20,7 +20,7 @@
 #include "pvr_common.h"
 
 /* Amount of padding required for VkBuffers to ensure we don't read beyond
- * a page boundary.
+ * the end of their memory.
  */
 #define PVR_BUFFER_MEMORY_PADDING_SIZE 4
 

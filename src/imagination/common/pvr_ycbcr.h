@@ -7,7 +7,10 @@
 
 #include <stdint.h>
 
-void pvr_setup_static_yuv_csc_table(uint8_t *const heap_ptr,
+struct pvr_device_info;
+
+void pvr_setup_static_yuv_csc_table(const struct pvr_device_info *dev_info,
+                                    uint8_t *const heap_ptr,
                                     uint64_t yuv_table_offset_in_bytes);
 
 #define PVR_YCBCR_SLOT_RGB_IDENTITY 0

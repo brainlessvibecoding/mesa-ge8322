@@ -80,7 +80,7 @@ void pvr_csb_init(struct pvr_device *device,
 {
    csb->start = NULL;
    csb->next = NULL;
-   csb->pvr_bo = NULL;
+   csb->segment = NULL;
    csb->end = NULL;
    csb->relocation_mark = NULL;
 
@@ -91,11 +91,34 @@ void pvr_csb_init(struct pvr_device *device,
    csb->device = device;
    csb->stream_type = stream_type;
    csb->status = VK_SUCCESS;
+   csb->deferred_cs_in_update = false;
 
-   if (stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED)
+   if (stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
       csb->deferred_cs_mem = UTIL_DYNARRAY_INIT;
-   else
-      list_inithead(&csb->pvr_bo_list);
+      csb->deferred_cs_update_offsets = UTIL_DYNARRAY_INIT;
+   } else {
+      list_inithead(&csb->segments);
+   }
+}
+
+/**
+ * \brief Notes that a state update starts at the end of a deferred stream.
+ *
+ * \param[in,out] csb Deferred Control Stream Builder object.
+ */
+void pvr_csb_deferred_update_start(struct pvr_csb *csb)
+{
+   uint32_t *offset;
+
+   assert(csb->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED);
+
+   offset = util_dynarray_grow(&csb->deferred_cs_update_offsets, uint32_t, 1);
+   if (!offset) {
+      csb->status = vk_error(csb->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   *offset = util_dynarray_num_elements(&csb->deferred_cs_mem, uint8_t);
 }
 
 /**
@@ -115,10 +138,14 @@ void pvr_csb_finish(struct pvr_csb *csb)
 
    if (csb->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
       util_dynarray_fini(&csb->deferred_cs_mem);
+      util_dynarray_fini(&csb->deferred_cs_update_offsets);
    } else {
-      list_for_each_entry_safe (struct pvr_bo, pvr_bo, &csb->pvr_bo_list, link) {
-         list_del(&pvr_bo->link);
-         pvr_bo_free(csb->device, pvr_bo);
+      list_for_each_entry_safe (struct pvr_suballoc_bo,
+                                segment,
+                                &csb->segments,
+                                link) {
+         list_del(&segment->link);
+         pvr_bo_suballoc_free(segment);
       }
    }
 
@@ -127,31 +154,33 @@ void pvr_csb_finish(struct pvr_csb *csb)
 }
 
 /**
- * \brief Discard information only required while building and return the BOs.
+ * \brief Discard information only required while building and return the
+ * segments.
  *
  * \param[in] csb Control Stream Builder object to bake.
- * \param[out] bo_list_out A list of \c pvr_bo containing the control stream.
+ * \param[out] segments_out A list of \c pvr_suballoc_bo containing the control
+ *                          stream.
  *
  * \return The last status value of \c csb.
  *
- * The value of \c bo_list_out is only defined iff this function returns
+ * The value of \c segments_out is only defined iff this function returns
  * \c VK_SUCCESS. It is not allowed to call this function on a \c pvr_csb for
  * a deferred control stream type.
  *
  * The state of \c csb after calling this function (iff it returns
  * \c VK_SUCCESS) is identical to that after calling #pvr_csb_finish().
  * Unlike #pvr_csb_finish(), however, the caller must free every entry in
- * \c bo_list_out itself.
+ * \c segments_out itself.
  */
 VkResult pvr_csb_bake(struct pvr_csb *const csb,
-                      struct list_head *const bo_list_out)
+                      struct list_head *const segments_out)
 {
    assert(csb->stream_type != PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED);
 
    if (csb->status != VK_SUCCESS)
       return csb->status;
 
-   list_replace(&csb->pvr_bo_list, bo_list_out);
+   list_replace(&csb->segments, segments_out);
 
    /* Same as pvr_csb_finish(). */
    pvr_csb_init(NULL, PVR_CMD_STREAM_TYPE_INVALID, csb);

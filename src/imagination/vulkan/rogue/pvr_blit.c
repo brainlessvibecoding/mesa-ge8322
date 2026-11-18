@@ -44,6 +44,7 @@
 #include "pvr_usc.h"
 #include "pvr_utrace.h"
 #include "util/bitscan.h"
+#include "util/format/format_utils.h"
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/u_dynarray.h"
@@ -57,6 +58,15 @@
 /* TODO: Investigate where this limit comes from. */
 #define PVR_MAX_TRANSFER_SIZE_IN_TEXELS 2048U
 #define PVR_RESOLVE_DEFAULT PVR_RESOLVE_BLEND
+
+/* Formats whose texels are copied a block at a time: the compressed ones and
+ * the subsampled ones (4:2:2 packed YUV, two texels a block).
+ */
+static inline bool pvr_format_is_blocked(enum pipe_format format)
+{
+   return util_format_is_compressed(format) ||
+          util_format_get_blockwidth(format) > 1;
+}
 
 static inline void
 pvr_transfer_cmd_init_default(struct pvr_cmd_buffer *cmd_buffer,
@@ -115,7 +125,7 @@ static void pvr_setup_buffer_surface(struct pvr_transfer_cmd_surface *surface,
    rect->extent.width = width;
    rect->extent.height = height;
 
-   if (util_format_is_compressed(pformat)) {
+   if (pvr_format_is_blocked(pformat)) {
       uint32_t block_width = util_format_get_blockwidth(pformat);
       uint32_t block_height = util_format_get_blockheight(pformat);
 
@@ -211,7 +221,16 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
 
    pvr_get_image_subresource_layout(image, &sub_resource, &info);
 
-   surface->dev_addr = PVR_DEV_ADDR_OFFSET(image->dev_addr, info.offset);
+   if (image->disjoint) {
+      const struct pvr_image_plane *plane =
+         pvr_plane_from_aspect_const(image, aspect_mask);
+
+      surface->dev_addr = PVR_DEV_ADDR_OFFSET(plane->dev_addr, info.offset);
+   } else {
+      /* dev_addr already includes data_offset. */
+      surface->dev_addr =
+         PVR_DEV_ADDR_OFFSET(image->dev_addr, info.offset - image->data_offset);
+   }
    surface->width = width;
    surface->height = height;
    surface->depth = depth;
@@ -222,6 +241,7 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
    surface->vk_format = format;
    surface->mem_layout = image->memlayout;
    surface->sample_count = image->vk.samples;
+   surface->fbc = image->fbc;
 
    if (image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)
       surface->z_position = fdepth;
@@ -233,14 +253,16 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
    rect->extent.width = extent->width;
    rect->extent.height = extent->height;
 
-   if (util_format_is_compressed(image_pformat) &&
-       !util_format_is_compressed(pformat)) {
+   if (pvr_format_is_blocked(image_pformat) &&
+       !pvr_format_is_blocked(pformat)) {
       uint32_t block_width = util_format_get_blockwidth(image_pformat);
       uint32_t block_height = util_format_get_blockheight(image_pformat);
 
+      /* The stride is in blocks already: the row pitch over the size of a
+       * texel of the copy format, which is a block's.
+       */
       surface->width = MAX2(1U, DIV_ROUND_UP(surface->width, block_width));
       surface->height = MAX2(1U, DIV_ROUND_UP(surface->height, block_height));
-      surface->stride = MAX2(1U, DIV_ROUND_UP(surface->stride, block_width));
 
       rect->offset.x /= block_width;
       rect->offset.y /= block_height;
@@ -249,6 +271,67 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
       rect->extent.height =
          MAX2(1U, DIV_ROUND_UP(rect->extent.height, block_height));
    }
+}
+
+/* The texture unit filters in z only within images of 3D twiddled layout. A
+ * blit with linear filtering from a 3D image in another layout first copies the
+ * source slices it reads into such a surface and samples that.
+ */
+static VkResult
+pvr_copy_slices_to_3d_twiddled(struct pvr_cmd_buffer *cmd_buffer,
+                               const struct pvr_transfer_cmd_surface *first_slice,
+                               uint32_t depth_pitch,
+                               const VkRect2D *rect,
+                               uint32_t slices,
+                               struct pvr_transfer_cmd_surface *twiddled)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   const uint32_t bpp = vk_format_get_blocksize(first_slice->vk_format);
+   const uint32_t width = util_next_power_of_two(first_slice->width);
+   const uint32_t height = util_next_power_of_two(first_slice->height);
+   const uint32_t depth = util_next_power_of_two(slices);
+   struct pvr_suballoc_bo *bo;
+   VkResult result;
+
+   result = pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
+                                          device->heaps.general_heap,
+                                          (uint64_t)width * height * depth * bpp,
+                                          &bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *twiddled = *first_slice;
+   twiddled->dev_addr = bo->dev_addr;
+   twiddled->depth = slices;
+   twiddled->stride = width;
+   twiddled->mem_layout = PVR_MEMLAYOUT_3DTWIDDLED;
+   twiddled->fbc = false;
+   twiddled->z_position = 0.0f;
+
+   for (uint32_t z = 0U; z < slices; z++) {
+      struct pvr_transfer_cmd *transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
+      if (!transfer_cmd)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+      transfer_cmd->sources[0].surface = *first_slice;
+      transfer_cmd->sources[0].surface.dev_addr.addr += (uint64_t)depth_pitch * z;
+      transfer_cmd->sources[0].mappings[0].src_rect = *rect;
+      transfer_cmd->sources[0].mappings[0].dst_rect = *rect;
+      transfer_cmd->sources[0].mapping_count++;
+      transfer_cmd->source_count = 1;
+
+      transfer_cmd->dst = *twiddled;
+      transfer_cmd->dst.z_position = (float)z;
+      transfer_cmd->scissor = *rect;
+
+      result = pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);
+      if (result != VK_SUCCESS) {
+         vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+         return result;
+      }
+   }
+
+   return VK_SUCCESS;
 }
 
 void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
@@ -397,8 +480,13 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
 
          /* Setup the transfer surfaces once per image layer, which saves us
           * from repeating subresource queries by manually incrementing the
-          * depth slices.
+          * depth slices. A source in another layout than 3D twiddled starts
+          * at its first slice, and each destination slice takes the address
+          * of the source slice its z falls in.
           */
+         bool src_twiddled_3d = src->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
+         float src_z = initial_depth_offset;
+
          pvr_setup_transfer_surface(device,
                                     &src_surface,
                                     &src_rect,
@@ -407,11 +495,33 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
                                     region->srcSubresource.mipLevel,
                                     &region->srcOffsets[0],
                                     &src_extent,
-                                    initial_depth_offset,
+                                    src_twiddled_3d ? initial_depth_offset
+                                                    : 0.0f,
                                     vk_format_get_plane_aspect_format(
                                        src->vk.format,
                                        region->srcSubresource.aspectMask),
                                     region->srcSubresource.aspectMask);
+
+         const pvr_dev_addr_t src_first_slice = src_surface.dev_addr;
+
+         if (!src_twiddled_3d && src->vk.image_type == VK_IMAGE_TYPE_3D &&
+             filter == PVR_FILTER_LINEAR) {
+            struct pvr_transfer_cmd_surface slice = src_surface;
+            VkResult result;
+
+            slice.dev_addr.addr += (uint64_t)src_info.depthPitch * min_src_z;
+            result = pvr_copy_slices_to_3d_twiddled(cmd_buffer,
+                                                    &slice,
+                                                    src_info.depthPitch,
+                                                    &src_rect,
+                                                    max_src_z - min_src_z,
+                                                    &src_surface);
+            if (result != VK_SUCCESS)
+               goto end_cmd_blit_image2;
+
+            src_twiddled_3d = true;
+            src_z -= min_src_z;
+         }
 
          pvr_setup_transfer_surface(device,
                                     &dst_surface,
@@ -442,6 +552,14 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
             transfer_cmd->sources[0].mappings[0].flip_y = flip_y;
             transfer_cmd->sources[0].mapping_count++;
 
+            if (src_twiddled_3d) {
+               src_surface.z_position = src_z;
+            } else {
+               src_surface.dev_addr.addr =
+                  src_first_slice.addr +
+                  (uint64_t)src_info.depthPitch * (uint32_t)src_z;
+            }
+
             transfer_cmd->sources[0].surface = src_surface;
             transfer_cmd->sources[0].filter = filter;
             transfer_cmd->source_count = 1;
@@ -456,12 +574,7 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
                goto end_cmd_blit_image2;
             }
 
-            if (src_surface.mem_layout == PVR_MEMLAYOUT_3DTWIDDLED) {
-               src_surface.z_position += z_slice_stride;
-            } else {
-               src_surface.dev_addr.addr +=
-                  src_info.depthPitch * ((uint32_t)z_slice_stride);
-            }
+            src_z += z_slice_stride;
 
             if (dst_surface.mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)
                dst_surface.z_position += 1.0f;
@@ -488,6 +601,8 @@ static VkFormat pvr_get_copy_format(VkFormat format,
       return VK_FORMAT_R8G8_SINT;
    case VK_FORMAT_R8G8B8_SNORM:
       return VK_FORMAT_R8G8B8_SINT;
+   case VK_FORMAT_B8G8R8_SNORM:
+      return VK_FORMAT_B8G8R8_SINT;
    case VK_FORMAT_R8G8B8A8_SNORM:
       return VK_FORMAT_R8G8B8A8_SINT;
    case VK_FORMAT_B8G8R8A8_SNORM:
@@ -549,6 +664,57 @@ static VkFormat pvr_get_copy_or_resolve_format(VkFormat format,
    return pvr_get_copy_format(format, aspects);
 }
 
+/* The formats of a copy between the depth or stencil aspect of an image and a
+ * color image (VK_KHR_maintenance8): the color image takes the place of the
+ * buffer in a copy of that aspect to or from a buffer, so a copy into one
+ * aspect of a combined format keeps the other.
+ */
+static void pvr_get_ds_color_copy_formats(const struct pvr_image *src,
+                                          const struct pvr_image *dst,
+                                          const VkImageCopy2 *region,
+                                          VkFormat *src_format_out,
+                                          VkFormat *dst_format_out,
+                                          uint32_t *flags_out)
+{
+   if (vk_format_is_depth_or_stencil(src->vk.format)) {
+      const VkFormat format = src->vk.format;
+
+      if (!pvr_vk_format_is_combined_ds(format)) {
+         *src_format_out = pvr_get_raw_copy_format(format);
+         *dst_format_out = *src_format_out;
+      } else if (region->srcSubresource.aspectMask ==
+                 VK_IMAGE_ASPECT_STENCIL_BIT) {
+         *src_format_out = format;
+         *dst_format_out = VK_FORMAT_S8_UINT;
+      } else if (format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+         *src_format_out = format;
+         *dst_format_out = VK_FORMAT_D32_SFLOAT;
+      } else {
+         *src_format_out = pvr_get_raw_copy_format(format);
+         *dst_format_out = *src_format_out;
+      }
+   } else {
+      const VkFormat format = dst->vk.format;
+
+      if (!pvr_vk_format_is_combined_ds(format)) {
+         *src_format_out = pvr_get_raw_copy_format(format);
+         *dst_format_out = *src_format_out;
+         return;
+      }
+
+      *flags_out |= PVR_TRANSFER_CMD_FLAGS_DSMERGE;
+
+      if (region->dstSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT) {
+         *src_format_out = vk_format_stencil_only(format);
+      } else {
+         *src_format_out = vk_format_depth_only(format);
+         *flags_out |= PVR_TRANSFER_CMD_FLAGS_PICKD;
+      }
+
+      *dst_format_out = format;
+   }
+}
+
 static VkResult
 pvr_copy_or_resolve_image_region(struct pvr_cmd_buffer *cmd_buffer,
                                  enum pvr_resolve_op resolve_op,
@@ -564,8 +730,8 @@ pvr_copy_or_resolve_image_region(struct pvr_cmd_buffer *cmd_buffer,
       vk_format_get_plane_aspect_format(dst->vk.format,
                                         region->dstSubresource.aspectMask));
    const bool do_resolve = src->vk.samples > 1U && dst->vk.samples < 2U;
-   bool src_block_compressed = util_format_is_compressed(src_pformat);
-   bool dst_block_compressed = util_format_is_compressed(dst_pformat);
+   bool src_block_compressed = pvr_format_is_blocked(src_pformat);
+   bool dst_block_compressed = pvr_format_is_blocked(dst_pformat);
    VkExtent3D src_extent;
    VkExtent3D dst_extent;
    VkFormat dst_format;
@@ -596,7 +762,15 @@ pvr_copy_or_resolve_image_region(struct pvr_cmd_buffer *cmd_buffer,
    src_format = pvr_get_copy_or_resolve_format(src->vk.format,
                                                region->srcSubresource.aspectMask,
                                                do_resolve);
-   if (pvr_vk_format_is_combined_ds(src->vk.format)) {
+   if (vk_format_is_depth_or_stencil(src->vk.format) !=
+       vk_format_is_depth_or_stencil(dst->vk.format)) {
+      pvr_get_ds_color_copy_formats(src,
+                                    dst,
+                                    region,
+                                    &src_format,
+                                    &dst_format,
+                                    &flags);
+   } else if (pvr_vk_format_is_combined_ds(src->vk.format)) {
       dst_format = dst->vk.format;
    } else if (src_block_compressed && !dst_block_compressed) {
       src_format = dst_format =
@@ -614,6 +788,10 @@ pvr_copy_or_resolve_image_region(struct pvr_cmd_buffer *cmd_buffer,
        * source image format.
        */
       src_format = dst_format = pvr_get_raw_copy_format(src->vk.format);
+   } else if (!do_resolve && (src->fbc || dst->fbc)) {
+      /* Through the format the compressed one is read and written in. */
+      src_format = dst_format = pvr_image_fbc_raw_format(
+         src->fbc ? src->vk.format : dst->vk.format);
    } else {
       /* We don't care what format dst is as it's guaranteed to be size
        * compatible with src.
@@ -908,12 +1086,14 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                        const VkFormat dst_format,
                                        const uint32_t flags)
 {
-   enum pipe_format pformat = vk_format_to_pipe_format(dst_format);
+   enum pipe_format pformat = vk_format_to_pipe_format(
+      vk_format_get_plane_aspect_format(image->vk.format,
+                                        region->imageSubresource.aspectMask));
    uint32_t row_length_in_texels;
+   uint32_t row_length_in_blks;
    uint32_t buffer_slice_size;
    uint32_t buffer_layer_size;
    uint32_t height_in_blks;
-   uint32_t row_length;
    uint32_t layer_count;
 
    if (region->bufferRowLength == 0)
@@ -926,19 +1106,20 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
    else
       height_in_blks = region->bufferImageHeight;
 
-   if (util_format_is_compressed(pformat)) {
-      uint32_t block_width = util_format_get_blockwidth(pformat);
-      uint32_t block_height = util_format_get_blockheight(pformat);
-      uint32_t block_size = util_format_get_blocksize(pformat);
+   row_length_in_blks = row_length_in_texels;
 
-      height_in_blks = DIV_ROUND_UP(height_in_blks, block_height);
-      row_length_in_texels =
-         DIV_ROUND_UP(row_length_in_texels, block_width) * block_size;
+   /* A compressed image is copied as texels of src_format, one per block, so
+    * the buffer holds its rows and layers in blocks.
+    */
+   if (pvr_format_is_blocked(pformat)) {
+      row_length_in_blks = DIV_ROUND_UP(row_length_in_texels,
+                                        util_format_get_blockwidth(pformat));
+      height_in_blks =
+         DIV_ROUND_UP(height_in_blks, util_format_get_blockheight(pformat));
    }
 
-   row_length = row_length_in_texels * vk_format_get_blocksize(src_format);
-
-   buffer_slice_size = height_in_blks * row_length;
+   buffer_slice_size = height_in_blks * row_length_in_blks *
+                       vk_format_get_blocksize(src_format);
    buffer_layer_size = buffer_slice_size * region->imageExtent.depth;
    buffer_layer_size = align(buffer_layer_size, buffer_alignment);
 
@@ -1035,6 +1216,9 @@ pvr_copy_buffer_to_image_region(struct pvr_cmd_buffer *const cmd_buffer,
       }
 
       dst_format = image->vk.format;
+   } else if (image->fbc) {
+      src_format = pvr_image_fbc_raw_format(image->vk.format);
+      dst_format = src_format;
    } else {
       src_format = pvr_get_raw_copy_format(
          vk_format_get_plane_aspect_format(image->vk.format, aspect_mask));
@@ -1113,8 +1297,17 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
       region->imageSubresource.baseArrayLayer +
       vk_image_subresource_layer_count(&image->vk, &region->imageSubresource);
 
-   buffer_slice_size = buffer_image_height * buffer_row_length *
-                       vk_format_get_blocksize(dst_format);
+   if (pvr_format_is_blocked(pformat)) {
+      const uint32_t block_width = util_format_get_blockwidth(pformat);
+      const uint32_t block_height = util_format_get_blockheight(pformat);
+
+      buffer_slice_size = DIV_ROUND_UP(buffer_image_height, block_height) *
+                          DIV_ROUND_UP(buffer_row_length, block_width) *
+                          vk_format_get_blocksize(dst_format);
+   } else {
+      buffer_slice_size = buffer_image_height * buffer_row_length *
+                          vk_format_get_blocksize(dst_format);
+   }
 
    buffer_slice_size = align(buffer_slice_size, buffer_alignment);
 
@@ -1136,7 +1329,7 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
    dst_rect.extent.height = region->imageExtent.height;
    dst_surface.sample_count = image->vk.samples;
 
-   if (util_format_is_compressed(pformat)) {
+   if (pvr_format_is_blocked(pformat)) {
       uint32_t block_width = util_format_get_blockwidth(pformat);
       uint32_t block_height = util_format_get_blockheight(pformat);
 
@@ -1239,6 +1432,9 @@ pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
    if (aspect_mask & (~VK_IMAGE_ASPECT_STENCIL_BIT)) {
       if (src_format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
          dst_format = VK_FORMAT_D32_SFLOAT;
+      } else if (image->fbc) {
+         src_format = pvr_image_fbc_raw_format(image->vk.format);
+         dst_format = src_format;
       } else {
          src_format = pvr_get_raw_copy_format(src_format);
 
@@ -1368,6 +1564,29 @@ static VkResult pvr_clear_image_range(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
+/* Writes every tile of a compressed image as transparent black. The PBE writes
+ * the tiles' headers with them, and a fill of the whole image reads none, so
+ * this also sets up an image whose headers are not valid yet.
+ */
+VkResult pvr_init_fbc_image(struct pvr_cmd_buffer *cmd_buffer,
+                            const struct pvr_image *image)
+{
+   static const VkClearColorValue transparent_black = { 0 };
+   const VkImageSubresourceRange range = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .levelCount = 1,
+      .layerCount = 1,
+   };
+
+   assert(image->fbc);
+
+   return pvr_clear_image_range(cmd_buffer,
+                                image,
+                                &transparent_black,
+                                &range,
+                                0);
+}
+
 void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
                                   VkImage _image,
                                   VkImageLayout imageLayout,
@@ -1386,18 +1605,139 @@ void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
    }
 }
 
+/* Without ERN 42064 the PBE has no byte mask, and a fill runs no shader, so a
+ * fill of one aspect of a packed depth/stencil image writes the other aspect
+ * too. A merge keeps it: take the clear value from a one texel source instead.
+ */
+static VkResult
+pvr_clear_ds_aspect_with_merge(struct pvr_cmd_buffer *cmd_buffer,
+                               const struct pvr_image *image,
+                               const VkClearDepthStencilValue *pDepthStencil,
+                               const VkImageSubresourceRange *psRange)
+{
+   const uint32_t layer_count =
+      vk_image_subresource_layer_count(&image->vk, psRange);
+   const uint32_t level_count =
+      vk_image_subresource_level_count(&image->vk, psRange);
+   const uint32_t max_layers = psRange->baseArrayLayer + layer_count;
+   const uint32_t max_level = psRange->baseMipLevel + level_count;
+   uint32_t flags = PVR_TRANSFER_CMD_FLAGS_DSMERGE;
+   struct pvr_suballoc_bo *texel_bo;
+   const VkOffset3D offset = { 0 };
+   VkExtent3D mip_extent;
+   VkFormat src_format;
+   uint32_t texel;
+   VkResult result;
+
+   if (psRange->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+      src_format = vk_format_depth_only(image->vk.format);
+      flags |= PVR_TRANSFER_CMD_FLAGS_PICKD;
+
+      if (vk_format_has_float_depth(src_format)) {
+         texel = fui(pDepthStencil->depth);
+      } else {
+         const unsigned depth_bits =
+            vk_format_get_component_bits(src_format,
+                                         UTIL_FORMAT_COLORSPACE_ZS,
+                                         0);
+
+         texel = _mesa_float_to_unorm(pDepthStencil->depth, depth_bits);
+      }
+   } else {
+      src_format = vk_format_stencil_only(image->vk.format);
+      texel = pDepthStencil->stencil;
+   }
+
+   result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                               &texel,
+                                               sizeof(texel),
+                                               &texel_bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   for (uint32_t layer = psRange->baseArrayLayer; layer < max_layers; layer++) {
+      for (uint32_t level = psRange->baseMipLevel; level < max_level; level++) {
+         pvr_calc_mip_level_extents(image, level, &mip_extent);
+
+         for (uint32_t depth = 0; depth < mip_extent.depth; depth++) {
+            struct pvr_transfer_cmd_source *src;
+            struct pvr_transfer_cmd *transfer_cmd;
+
+            transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
+            if (!transfer_cmd)
+               return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+            transfer_cmd->flags = flags;
+
+            src = &transfer_cmd->sources[0];
+            pvr_setup_buffer_surface(&src->surface,
+                                     &src->mappings[0].src_rect,
+                                     texel_bo->dev_addr,
+                                     0,
+                                     src_format,
+                                     src_format,
+                                     1,
+                                     1,
+                                     1);
+            src->surface.depth = 1;
+            transfer_cmd->source_count = 1;
+
+            pvr_setup_transfer_surface(cmd_buffer->device,
+                                       &transfer_cmd->dst,
+                                       &transfer_cmd->scissor,
+                                       image,
+                                       layer,
+                                       level,
+                                       &offset,
+                                       &mip_extent,
+                                       depth,
+                                       image->vk.format,
+                                       psRange->aspectMask);
+
+            src->mappings[0].dst_rect = transfer_cmd->scissor;
+            src->mapping_count++;
+
+            result =
+               pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);
+            if (result != VK_SUCCESS) {
+               vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+               return result;
+            }
+         }
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
 void pvr_clear_depth_stencil_image(struct pvr_cmd_buffer *cmd_buffer,
                                    const struct pvr_image *image,
                                    const VkClearDepthStencilValue *pDepthStencil,
                                    uint32_t rangeCount,
                                    const VkImageSubresourceRange *pRanges)
 {
+   const struct pvr_device_info *dev_info =
+      &cmd_buffer->device->pdevice->dev_info;
+
    for (uint32_t i = 0; i < rangeCount; i++) {
       const VkImageAspectFlags ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT |
                                            VK_IMAGE_ASPECT_STENCIL_BIT;
       VkClearColorValue clear_ds = { 0 };
       uint32_t flags = 0U;
       VkResult result;
+
+      if (vk_format_aspects(image->vk.format) == ds_aspect &&
+          pRanges[i].aspectMask != ds_aspect &&
+          !PVR_HAS_ENHANCEMENT(dev_info, 42064)) {
+         result = pvr_clear_ds_aspect_with_merge(cmd_buffer,
+                                                 image,
+                                                 pDepthStencil,
+                                                 pRanges + i);
+         if (result != VK_SUCCESS)
+            return;
+
+         continue;
+      }
 
       if (vk_format_aspects(image->vk.format) == ds_aspect &&
           pRanges[i].aspectMask != ds_aspect) {
@@ -1450,10 +1790,10 @@ static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
    VkDeviceSize offset = 0;
 
    while (offset < size) {
-      const VkDeviceSize remaining_size = size - offset;
+      VkDeviceSize remaining_size = size - offset;
       struct pvr_transfer_cmd *transfer_cmd;
       uint32_t src_align = (src_addr.addr + offset + src_offset) & 0xF;
-      uint32_t dst_align = (dst_addr.addr + offset + src_offset) & 0xF;
+      uint32_t dst_align = (dst_addr.addr + offset + dst_offset) & 0xF;
       uint32_t texel_width;
       VkDeviceSize texels;
       VkFormat vk_format;
@@ -1469,12 +1809,22 @@ static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
          /* Only if address is 128bpp aligned */
          vk_format = VK_FORMAT_R32G32B32A32_UINT;
          texel_width = 16U;
-      } else if (remaining_size >= 4U) {
+      } else if (remaining_size >= 4U && (src_align % 4U) == 0 &&
+                 (dst_align % 4U) == 0) {
          vk_format = VK_FORMAT_R32_UINT;
          texel_width = 4U;
       } else {
+         /* Wider texels at an address off their size would be split into
+          * bytes, which makes the rows too wide for the transfer.
+          */
          vk_format = VK_FORMAT_R8_UINT;
          texel_width = 1U;
+
+         /* Up to the next 16 byte boundary if both addresses are as far from
+          * one, so that the rest can be copied in wider texels.
+          */
+         if (src_align == dst_align)
+            remaining_size = MIN2(remaining_size, 16U - src_align);
       }
 
       texels = remaining_size / texel_width;
@@ -1855,12 +2205,8 @@ static VkResult pvr_clear_color_attachment_static(
       device->heaps.pds_heap,
       clear_attachment_program->texture_program_data_size,
       &pds_texture_program_bo);
-   if (result != VK_SUCCESS) {
-      list_del(&const_shareds_buffer->link);
-      pvr_bo_suballoc_free(const_shareds_buffer);
-
+   if (result != VK_SUCCESS)
       return result;
-   }
 
    buffer = pvr_bo_suballoc_get_map_addr(pds_texture_program_bo);
    pds_texture_program_addr = pds_texture_program_bo->dev_addr.addr -
@@ -1937,15 +2283,8 @@ static VkResult pvr_clear_color_attachment_static(
       &cmd_buffer->state.current_sub_cmd->gfx.control_stream,
       &template,
       &pvr_bo);
-   if (result != VK_SUCCESS) {
-      list_del(&pds_texture_program_bo->link);
-      pvr_bo_suballoc_free(pds_texture_program_bo);
-
-      list_del(&const_shareds_buffer->link);
-      pvr_bo_suballoc_free(const_shareds_buffer);
-
+   if (result != VK_SUCCESS)
       return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-   }
 
    list_add(&pvr_bo->link, &cmd_buffer->bo_list);
 
@@ -2214,6 +2553,19 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
                                                       rect_count,
                                                       rects);
 
+   /* Without render target arrays a layered sub command clears its layers
+    * in the stream, each in its view; so does a secondary command buffer,
+    * which may be executed in one, besides the transfers for the other
+    * layers that a sub command of one view needs.
+    */
+   const bool layered_clear =
+      !PVR_HAS_FEATURE(dev_info, gs_rta_support) && !multiview_enabled &&
+      (sub_cmd->layered ||
+       cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+
+   if (layered_clear)
+      sub_cmd->view_index_wanted = true;
+
    /* 4 because we're expecting the USC to output X, Y, Z, and W. */
    vs_output_size_in_bytes = PVR_DW_TO_BYTES(4);
    if (vs_has_rt_id_output)
@@ -2241,7 +2593,7 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
                 pass->hw_setup->render_count > 0);
          hw_render = pvr_arch_pass_info_get_hw_render(
             &cmd_buffer->state.render_pass_info,
-            0);
+            cmd_buffer->state.render_pass_info.current_hw_subpass);
 
          /* TODO: verify that the hw_render if is_render_init is true is
           * exclusive to a non dynamic rendering path.
@@ -2385,6 +2737,13 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
 
          pvr_pds_clear_rta_vertex_shader_program_init_base(&pds_program,
                                                            multi_layer_vert_bo);
+      } else if (layered_clear) {
+         pvr_pds_clear_layered_vertex_shader_program_init_base(
+            &pds_program,
+            cmd_buffer->device->static_clear_state
+               ->usc_layered_vertex_shader_bo,
+            cmd_buffer->device->static_clear_state
+               ->usc_layered_vertex_shader_temps);
       } else {
          /* We can reuse the device's code section but we'll need to upload data
           * sections so initialize the program.
@@ -2411,7 +2770,8 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          VkResult result;
 
          if (!PVR_HAS_FEATURE(dev_info, gs_rta_support) &&
-             (clear_rect->baseArrayLayer != 0 || clear_rect->layerCount > 1)) {
+             (clear_rect->baseArrayLayer != 0 || clear_rect->layerCount > 1) &&
+             !sub_cmd->layered) {
             result = pvr_add_deferred_rta_clear(cmd_buffer,
                                                 attachment,
                                                 clear_rect,
@@ -2419,7 +2779,7 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
             if (result != VK_SUCCESS)
                return;
 
-            if (clear_rect->baseArrayLayer != 0)
+            if (clear_rect->baseArrayLayer != 0 && !layered_clear)
                continue;
          }
 
@@ -2437,7 +2797,7 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
 
          list_add(&vertices_bo->link, &cmd_buffer->bo_list);
 
-         if (vs_has_rt_id_output) {
+         if (vs_has_rt_id_output || layered_clear) {
             if (current_base_array_layer != clear_rect->baseArrayLayer) {
                const uint32_t base_array_layer = clear_rect->baseArrayLayer;
                struct pvr_pds_upload pds_program_code_upload;
@@ -2485,9 +2845,18 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          pds_program_upload.data_offset = pds_program_data_upload.data_offset;
          pds_program_upload.data_size = pds_program_data_upload.data_size;
 
+         /* An instance per layer: the layer follows the coordinates in the
+          * vertex, and for the views of a layered render the view index.
+          */
+         const uint32_t instances =
+            PVR_HAS_FEATURE(dev_info, gs_rta_support) || layered_clear
+               ? clear_rect->layerCount
+               : 1;
+         const uint32_t vertex_input_dwords =
+            PVR_CLEAR_VERTEX_COORDINATES + (layered_clear ? 2 : 0);
+
          vdm_cs_size_in_dw =
-            pvr_clear_vdm_state_get_size_in_dw(dev_info,
-                                               clear_rect->layerCount);
+            pvr_clear_vdm_state_get_size_in_dw(dev_info, instances);
 
          pvr_csb_set_relocation_mark(&sub_cmd->control_stream);
 
@@ -2504,7 +2873,8 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
                                   pds_program.temps_used,
                                   4,
                                   vs_output_size_in_bytes,
-                                  clear_rect->layerCount,
+                                  instances,
+                                  vertex_input_dwords,
                                   vdm_cs_buffer);
 
          pvr_csb_clear_relocation_mark(&sub_cmd->control_stream);
@@ -2519,6 +2889,16 @@ void pvr_clear_attachments_render_init(struct pvr_cmd_buffer *cmd_buffer,
    pvr_clear_attachments(cmd_buffer, 1, attachment, 1, rect, true);
 }
 
+/* A clear of an attachment of the current subpass, by its colour index, that
+ * the subpass's initialization leaves to be drawn.
+ */
+void pvr_clear_attachments_subpass_init(struct pvr_cmd_buffer *cmd_buffer,
+                                        const VkClearAttachment *attachment,
+                                        const VkClearRect *rect)
+{
+   pvr_clear_attachments(cmd_buffer, 1, attachment, 1, rect, false);
+}
+
 void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
                                    uint32_t attachmentCount,
                                    const VkClearAttachment *pAttachments,
@@ -2531,6 +2911,8 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
    assert(state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+
+   sub_cmd->init_clears_only = false;
 
    /* TODO: There are some optimizations that can be made here:
     *  - For a full screen clear, update the clear values for the corresponding

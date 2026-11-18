@@ -32,6 +32,7 @@
 #include "hwdef/rogue_hw_utils.h"
 #include "pvr_device.h"
 #include "pvr_hw_pass.h"
+#include "pvr_image.h"
 #include "pvr_formats.h"
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
@@ -103,6 +104,11 @@ struct pvr_render_int_attachment {
     * non-resident and referenced as a color or depth attachment.
     */
    VkAttachmentLoadOp stencil_load_op;
+
+   /* The views of the renders that stored this depth/stencil attachment for
+    * the renders after them to load.
+    */
+   uint32_t ds_stored_view_mask;
 
    /* Count of uses of this attachment in unscheduled subpasses. */
    uint32_t remaining_count;
@@ -200,6 +206,9 @@ struct pvr_renderpass_subpass {
 };
 
 struct pvr_renderpass_context {
+   /* Whether images may get frame buffer compression. */
+   bool fbc;
+
    /* Internal information about each input attachment. */
    struct pvr_render_int_attachment *int_attach;
 
@@ -398,6 +407,16 @@ pvr_is_space_in_buffer(const struct pvr_device_info *dev_info,
    return -1;
 }
 
+/* Whether an attachment may be a compressed image. */
+static bool
+pvr_attachment_may_compress(const struct pvr_renderpass_context *ctx,
+                            const struct pvr_render_pass_attachment *attachment)
+{
+   return ctx->fbc && attachment->sample_count == 1 &&
+          pvr_image_fbc_raw_format(attachment->vk_format) !=
+             VK_FORMAT_UNDEFINED;
+}
+
 static VkResult
 pvr_surface_setup_render_init(struct pvr_renderpass_context *ctx,
                               struct pvr_renderpass_storage_firstuse *first_use,
@@ -436,8 +455,13 @@ pvr_surface_setup_render_init(struct pvr_renderpass_context *ctx,
       buffer->used[start + i] = true;
    }
 
-   if (load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
-       load_op == VK_ATTACHMENT_LOAD_OP_NONE) {
+   /* Attachments that may be compressed images stay, as DONT_CARE: where a
+    * render area covers 8x8 tiles of one only in part, the background object
+    * loads it (pvr_renderpass_hwsetup_render::fbc_load_op_state).
+    */
+   if ((load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
+        load_op == VK_ATTACHMENT_LOAD_OP_NONE) &&
+       !pvr_attachment_may_compress(ctx, attachment)) {
       *use_render_init = false;
    }
 
@@ -573,6 +597,8 @@ pvr_subpass_setup_render_init(struct pvr_renderpass_context *ctx)
              */
             if (use_render_init)
                hw_subpass->color_initops[j] = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            else if (pvr_attachment_may_compress(ctx, int_attach->attachment))
+               hw_subpass->fbc_init_mask |= BITFIELD_BIT(j);
          } else {
             /* This attachment is already present in on-chip storage so don't
              * do anything.
@@ -1092,6 +1118,7 @@ static VkResult pvr_close_render(const struct pvr_device *device,
       /* Load the depth and stencil before the next use. */
       ctx->int_ds_attach->load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
       ctx->int_ds_attach->stencil_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      ctx->int_ds_attach->ds_stored_view_mask |= hw_render->view_mask;
    }
 
    eot_setup = &hw_render->eot_setup;
@@ -1918,6 +1945,16 @@ pvr_can_combine_with_render(const struct pvr_device_info *dev_info,
    return true;
 }
 
+/* The load ops after which a view keeps loading the attachment: LOAD, and
+ * NONE, whose contents a store must leave as they were where the render
+ * writes nothing.
+ */
+static bool pvr_load_op_keeps_contents(VkAttachmentLoadOp load_op)
+{
+   return load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+          load_op == VK_ATTACHMENT_LOAD_OP_NONE;
+}
+
 static VkResult
 pvr_merge_subpass(const struct pvr_device *device,
                   struct pvr_renderpass_context *ctx,
@@ -2066,7 +2103,34 @@ pvr_merge_subpass(const struct pvr_device *device,
       bool stencil_load = false;
       bool depth_load = false;
 
-      if (int_ds_attach->load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
+      /* An earlier render stored the attachment for its views, which this one
+       * loads. With multiview the views that no earlier render used take the
+       * attachment's own load ops the first time instead, as the color
+       * attachments do (pvr_render_load_op_multiview_load_should_be_clear()):
+       * the whole render if it shares no view with those renders, else the
+       * job leaves those views' load out.
+       */
+      VkAttachmentLoadOp load_op = int_ds_attach->load_op;
+      VkAttachmentLoadOp stencil_load_op = int_ds_attach->stencil_load_op;
+
+      if (int_ds_attach->ds_stored_view_mask &&
+          !(input_subpass->view_mask & int_ds_attach->ds_stored_view_mask)) {
+         load_op = int_ds_attach->attachment->load_op;
+         stencil_load_op = int_ds_attach->attachment->stencil_load_op;
+      } else if (int_ds_attach->ds_stored_view_mask) {
+         const uint32_t first_use_view_mask =
+            input_subpass->view_mask & ~int_ds_attach->ds_stored_view_mask;
+
+         if (!pvr_load_op_keeps_contents(int_ds_attach->attachment->load_op))
+            hw_render->depth_noload_view_mask = first_use_view_mask;
+
+         if (!pvr_load_op_keeps_contents(
+                int_ds_attach->attachment->stencil_load_op)) {
+            hw_render->stencil_noload_view_mask = first_use_view_mask;
+         }
+      }
+
+      if (load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
          depth_load = true;
          setup_render_ds = true;
          hw_render->depth_init = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -2074,17 +2138,16 @@ pvr_merge_subpass(const struct pvr_device *device,
 
          assert(!ctx->ds_load_surface);
          ctx->ds_load_surface = int_ds_attach;
-      } else if (int_ds_attach->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+      } else if (load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
          hw_subpass->depth_initop = VK_ATTACHMENT_LOAD_OP_CLEAR;
       }
 
       if (int_ds_attach->attachment->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
-         if (int_ds_attach->stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
+         if (stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
             stencil_load = true;
             setup_render_ds = true;
             hw_render->stencil_init = VK_ATTACHMENT_LOAD_OP_LOAD;
-         } else if (int_ds_attach->stencil_load_op ==
-                    VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         } else if (stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
             hw_subpass->stencil_clear = true;
          }
       }
@@ -2497,7 +2560,6 @@ VkResult pvr_arch_create_renderpass_hwsetup(
    struct pvr_renderpass_hw_map *subpass_map;
    struct pvr_renderpass_hwsetup *hw_setup;
    struct pvr_renderpass_context *ctx;
-   bool requires_frag_pr = false;
    bool *surface_allocate;
    VkResult result;
 
@@ -2537,6 +2599,7 @@ VkResult pvr_arch_create_renderpass_hwsetup(
    }
 
    ctx->pass = pass;
+   ctx->fbc = pvr_device_compresses(device);
    ctx->hw_setup = hw_setup;
    ctx->int_attach = int_attachments;
    ctx->int_subpasses = int_subpasses;
@@ -2626,12 +2689,6 @@ VkResult pvr_arch_create_renderpass_hwsetup(
 
          if ((uint32_t)subpass->depth_stencil_attachment == i)
             int_attach->remaining_count++;
-
-         requires_frag_pr |= resolve_output_uses != 0;
-         /* TODO: Should this be checking the normal attachment store op? */
-         requires_frag_pr |= color_output_uses != 0 &&
-                             pass->attachments[i].stencil_store_op !=
-                                VK_ATTACHMENT_STORE_OP_STORE;
       }
 
       if (int_attach->attachment->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
@@ -2720,9 +2777,6 @@ VkResult pvr_arch_create_renderpass_hwsetup(
 
    /* Finalise the last in-progress render. */
    result = pvr_close_render(device, ctx);
-
-   for (uint32_t i = 0; i < hw_setup->render_count; i++)
-      hw_setup->renders[i].requires_frag_pr = requires_frag_pr;
 
 end_create_renderpass_hwsetup:
    if (result != VK_SUCCESS) {

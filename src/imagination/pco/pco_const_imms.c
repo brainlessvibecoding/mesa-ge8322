@@ -14,6 +14,7 @@
 #include "pco_builder.h"
 #include "pco_internal.h"
 #include "util/macros.h"
+#include "util/u_dynarray.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -163,6 +164,190 @@ inline static const struct const_reg_def *constreg_lookup(uint32_t imm)
                   constreg_cmp);
 }
 
+/** The most instructions after the first load of an immediate that later
+ * loads take its value. */
+#define PCO_REUSE_IMM_DISTANCE 64
+
+/** A load of an immediate and its place in the block. */
+struct imm_load {
+   pco_instr *instr;
+   unsigned pos;
+};
+
+/**
+ * \brief Reuses the first load of an immediate in a block for the later loads
+ * of the same value.
+ *
+ * Each component of a vector constant is loaded on its own, so a constant
+ * like vec3(x) took three loads of x. The later loads become movs, which are
+ * propagated into their uses. Only loads near the first are taken, so that
+ * an immediate a shader uses at its start and again at its end does not
+ * keep a register for all of it (the 64-bit address offsets of a shader
+ * that reads members of a buffer and writes them back).
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+static bool pco_reuse_imms(pco_shader *shader)
+{
+   bool progress = false;
+   struct util_dynarray loads;
+
+   util_dynarray_init(&loads, NULL);
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         unsigned pos = 0;
+
+         util_dynarray_clear(&loads);
+
+         pco_foreach_instr_in_block_safe (instr, block) {
+            ++pos;
+
+            if (instr->op != PCO_OP_MOVI32 || !pco_ref_is_ssa(instr->dest[0]))
+               continue;
+
+            uint32_t imm = pco_ref_get_imm(instr->src[0]);
+            struct imm_load *first = NULL;
+
+            util_dynarray_foreach (&loads, struct imm_load, pload) {
+               if (pco_ref_get_imm(pload->instr->src[0]) == imm) {
+                  first = pload;
+                  break;
+               }
+            }
+
+            if (first && pos - first->pos > PCO_REUSE_IMM_DISTANCE) {
+               /* Too far: this load stays, for the loads after it. */
+               *first = util_dynarray_pop(&loads, struct imm_load);
+               first = NULL;
+            }
+
+            if (!first) {
+               /* Loads that only some instances run don't hold the value for
+                * the others.
+                */
+               enum pco_exec_cnd exec_cnd = pco_instr_get_exec_cnd(instr);
+               if (exec_cnd == PCO_EXEC_CND_E1_ZX ||
+                   exec_cnd == PCO_EXEC_CND_EX_ZX) {
+                  util_dynarray_append(&loads,
+                                       ((struct imm_load){ instr, pos }));
+               }
+
+               continue;
+            }
+
+            pco_builder b =
+               pco_builder_create(func, pco_cursor_before_instr(instr));
+            pco_mov(&b,
+                    instr->dest[0],
+                    first->instr->dest[0],
+                    .exec_cnd = pco_instr_get_exec_cnd(instr));
+            pco_instr_delete(instr);
+
+            progress = true;
+         }
+      }
+   }
+
+   util_dynarray_fini(&loads);
+
+   return progress;
+}
+
+/**
+ * \brief Checks whether an SSA value is only used by float arithmetic.
+ *
+ * Integer ops take neg modifiers too, so a constant register can only be
+ * negated to give a float immediate if no integer op will see it.
+ *
+ * \param[in] func PCO function.
+ * \param[in] ssa SSA value.
+ * \return True if every use is a source of fadd, fmul or fmad, directly or
+ *         through movs.
+ */
+static bool only_float_arith_uses(pco_func *func, pco_ref ssa)
+{
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (psrc->val != ssa.val)
+            continue;
+
+         /* Later loads of the same immediate are movs of the first. */
+         if (instr->op == PCO_OP_MOV && pco_ref_is_ssa(instr->dest[0])) {
+            if (!only_float_arith_uses(func, instr->dest[0]))
+               return false;
+
+            continue;
+         }
+
+         if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL &&
+             instr->op != PCO_OP_FMAD) {
+            return false;
+         }
+      }
+   }
+
+   return true;
+}
+
+/**
+ * \brief Looks up a negative float immediate as the negation of a constant
+ * register.
+ *
+ * \param[in] func PCO function.
+ * \param[in] instr Immediate load.
+ * \return A pointer to the constant register definition of its absolute
+ *         value, or NULL if there is none or the load's uses don't allow it.
+ */
+static const struct const_reg_def *
+constreg_lookup_neg(pco_func *func, const pco_instr *instr)
+{
+   uint32_t imm = pco_ref_get_imm(instr->src[0]);
+   uint32_t exp = (imm >> 23) & 0xff;
+
+   /* Only normal floats, so that the value doesn't depend on denorm
+    * handling.
+    */
+   if (!(imm & BITFIELD_BIT(31)) || exp == 0 || exp == 0xff)
+      return NULL;
+
+   const struct const_reg_def *const_reg_def =
+      constreg_lookup(imm & ~BITFIELD_BIT(31));
+
+   if (!const_reg_def || const_reg_def->flr || const_reg_def->neg)
+      return NULL;
+
+   if (!pco_ref_is_ssa(instr->dest[0]) ||
+       !only_float_arith_uses(func, instr->dest[0])) {
+      return NULL;
+   }
+
+   return const_reg_def;
+}
+
+/**
+ * \brief Checks whether float arithmetic gets an immediate from a constant
+ * register without an instruction of its own.
+ *
+ * \param[in] imm The immediate.
+ * \return True if a constant register holds the immediate or, for a negative
+ *         float, its absolute value.
+ */
+bool pco_const_reg_holds(uint32_t imm)
+{
+   const struct const_reg_def *const_reg_def = constreg_lookup(imm);
+   if (const_reg_def)
+      return !const_reg_def->flr;
+
+   uint32_t exp = (imm >> 23) & 0xff;
+   if (!(imm & BITFIELD_BIT(31)) || exp == 0 || exp == 0xff)
+      return false;
+
+   const_reg_def = constreg_lookup(imm & ~BITFIELD_BIT(31));
+   return const_reg_def && !const_reg_def->flr && !const_reg_def->neg;
+}
+
 /**
  * \brief Converts immediates into constant register lookups where possible.
  *
@@ -171,7 +356,7 @@ inline static const struct const_reg_def *constreg_lookup(uint32_t imm)
  */
 bool pco_const_imms(pco_shader *shader)
 {
-   bool progress = false;
+   bool progress = pco_reuse_imms(shader);
 
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_instr_in_func_safe (instr, func) {
@@ -180,6 +365,12 @@ bool pco_const_imms(pco_shader *shader)
 
          const struct const_reg_def *const_reg_def =
             constreg_lookup(pco_ref_get_imm(instr->src[0]));
+         bool neg = false;
+
+         if (!const_reg_def) {
+            const_reg_def = constreg_lookup_neg(func, instr);
+            neg = true;
+         }
 
          if (!const_reg_def)
             continue;
@@ -191,7 +382,9 @@ bool pco_const_imms(pco_shader *shader)
          pco_ref const_reg =
             pco_ref_hwreg(const_reg_def->idx, PCO_REG_CLASS_CONST);
 
-         if (!const_reg_def->flr && !const_reg_def->neg) {
+         if (neg) {
+            pco_fneg(&b, dest, const_reg);
+         } else if (!const_reg_def->flr && !const_reg_def->neg) {
             pco_mov(&b, dest, const_reg);
          } else if (!const_reg_def->flr && const_reg_def->neg) {
             pco_fneg(&b, dest, const_reg);

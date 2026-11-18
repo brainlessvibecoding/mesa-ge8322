@@ -23,6 +23,8 @@
 #include "pvr_macros.h"
 #include "pvr_types.h"
 
+struct pvr_device;
+
 struct pvr_descriptor_set_layout_binding {
    VkDescriptorType type;
    VkDescriptorBindingFlags flags;
@@ -82,6 +84,16 @@ struct pvr_descriptor_set {
    pvr_dev_addr_t dev_addr; /** Descriptor set device address. */
    void *mapping; /** Descriptor set CPU mapping. */
 
+   /* What was written to the set, for the fragment shader variant that mixes
+    * in the border colour of compressed images: a combined image sampler of
+    * a compressed image whose border modes the driver clamped, a compressed
+    * sampled image, a sampler with a border mode. They stay set until the
+    * set is freed.
+    */
+   bool fbc_border;
+   bool fbc_image;
+   bool border_sampler;
+
    struct pvr_buffer_descriptor dynamic_buffers[];
 };
 
@@ -121,17 +133,17 @@ void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
    struct pvr_descriptor_set *set);
 
 void PVR_PER_ARCH(push_descriptor_set_update)(
+   const struct pvr_device *device,
    struct pvr_push_descriptor_set *push_set,
    struct pvr_descriptor_set_layout *layout,
    uint32_t descriptorWriteCount,
-   const VkWriteDescriptorSet *pDescriptorWrites,
-   const struct pvr_device_info *dev_info);
+   const VkWriteDescriptorSet *pDescriptorWrites);
 
 void PVR_PER_ARCH(push_descriptor_set_update_template)(
+   const struct pvr_device *device,
    struct pvr_push_descriptor_set *push_set,
    struct pvr_descriptor_set_layout *layout,
-   const VkPushDescriptorSetWithTemplateInfoKHR *info,
-   const struct pvr_device_info *dev_info);
+   const VkPushDescriptorSetWithTemplateInfoKHR *info);
 
 #endif
 

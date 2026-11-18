@@ -24,12 +24,6 @@
 #include <stdbool.h>
 #include <stdio.h>
 
-/** Context struct for barrier lowering. */
-struct pco_barrier_ctx {
-   bool *uses_usclib;
-   unsigned cnt_seq_offset;
-};
-
 /**
  * \brief Lowers a barrier instruction.
  *
@@ -45,8 +39,36 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       return false;
 
    struct shader_info *info = &b->shader->info;
+   pco_data *data = cb_data;
 
    mesa_scope exec_scope = nir_intrinsic_execution_scope(intr);
+
+   /* Stores to memory complete after the instructions that follow them, so
+    * a store or atomic after a buffer, image or global store could be seen
+    * before it, and so could one after a store of shared memory, which may
+    * lie in memory too (global_shmem, decided after this pass): barriers on
+    * those wait for the data fence (trans_barrier()), which costs nothing
+    * where nothing is outstanding. The execution part is lowered or dropped
+    * below.
+    */
+   const nir_variable_mode fenced_modes =
+      nir_intrinsic_memory_modes(intr) &
+      (nir_var_mem_ssbo | nir_var_mem_global | nir_var_image |
+       nir_var_mem_shared);
+   const nir_memory_semantics semantics = nir_intrinsic_memory_semantics(intr);
+
+   if (fenced_modes &&
+       (semantics & (NIR_MEMORY_ACQUIRE | NIR_MEMORY_RELEASE))) {
+      if (exec_scope == SCOPE_NONE)
+         return false;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_barrier(b,
+                  .execution_scope = SCOPE_NONE,
+                  .memory_scope = nir_intrinsic_memory_scope(intr),
+                  .memory_semantics = semantics,
+                  .memory_modes = fenced_modes);
+   }
 
    unsigned wg_size = info->workgroup_size[0] * info->workgroup_size[1] *
                       info->workgroup_size[2];
@@ -57,18 +79,23 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       return true;
    }
 
-   struct pco_barrier_ctx *ctx = cb_data;
-   if (ctx->cnt_seq_offset == ~0) {
-      ctx->cnt_seq_offset = info->shared_size;
-      /* Reserve 2x 32-bit coeffs for the barrier and sequence counters. */
-      info->shared_size += 2 * sizeof(uint32_t);
-      info->zero_initialize_shared_memory = true;
+   /* One barrier counter and sequence number serve all barriers of the
+    * shader. They start at zero in each work group; the rest of the shared
+    * memory only needs zeroing where the shader asks for that.
+    */
+   pco_range *counters = &data->cs.barrier_counters;
+   if (!counters->count) {
+      unsigned offset = ALIGN_POT(info->shared_size, sizeof(uint32_t));
+
+      info->shared_size = offset + 2 * sizeof(uint32_t);
+      counters->start = offset / sizeof(uint32_t);
+      counters->count = 2;
    }
 
-   unsigned counter_offset = ctx->cnt_seq_offset;
+   unsigned counter_offset = counters->start * sizeof(uint32_t);
    unsigned sequence_offset = counter_offset + sizeof(uint32_t);
 
-   *ctx->uses_usclib = true;
+   data->common.uses.usclib = true;
 
    unsigned num_slots = DIV_ROUND_UP(wg_size, ROGUE_MAX_INSTANCES_PER_TASK);
 
@@ -89,15 +116,10 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
  */
 bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data)
 {
-   struct pco_barrier_ctx ctx = {
-      .uses_usclib = &data->common.uses.usclib,
-      .cnt_seq_offset = ~0,
-   };
-
    bool progress = nir_shader_intrinsics_pass(shader,
                                               lower_barrier,
                                               nir_metadata_none,
-                                              &ctx);
+                                              data);
 
    data->common.uses.barriers |= progress;
 
@@ -121,10 +143,12 @@ lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       nir_def *value = intr->src[2].ssa;
       nir_def *value_swap = intr->src[3].ssa;
 
-      ASSERTED enum gl_access_qualifier access = nir_intrinsic_access(intr);
+      /* The emulation reads and writes memory itself, so the swap needs no
+       * coherent access, which nir_lower_atomics() does not give the swaps
+       * of the float atomics it lowers.
+       */
       ASSERTED unsigned num_components = intr->def.num_components;
       ASSERTED unsigned bit_size = intr->def.bit_size;
-      assert(access & ACCESS_COHERENT);
       assert(num_components == 1 && bit_size == 32);
 
       *uses_usclib = true;
@@ -227,10 +251,14 @@ bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data)
 struct subgroup_state {
    nir_variable *per_subgroup_var;
    nir_variable *per_invoc_var;
+   nir_variable *per_invoc_var64;
 };
 
 static nir_variable *
-subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
+subgroup_var_sized(nir_shader *shader,
+                   struct subgroup_state *state,
+                   bool per_invoc,
+                   unsigned bit_size)
 {
    struct shader_info *info = &shader->info;
 
@@ -257,6 +285,22 @@ subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
       return state->per_subgroup_var;
    }
 
+   /* A 64-bit one for the reductions of 64-bit values. */
+   if (bit_size == 64) {
+      if (!state->per_invoc_var64) {
+         unsigned num_invocations_aligned =
+            ALIGN_POT(num_invocations, ROGUE_MAX_INSTANCES_PER_TASK);
+
+         state->per_invoc_var64 = nir_variable_create(
+            shader,
+            nir_var_mem_shared,
+            glsl_array_type(glsl_uint64_t_type(), num_invocations_aligned, 0),
+            "per_invoc_var64");
+      }
+
+      return state->per_invoc_var64;
+   }
+
    /* Allocate a 32-bit var for each subgroup invocation
     * aligned to the subgroup size.
     */
@@ -274,6 +318,12 @@ subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
    }
 
    return state->per_invoc_var;
+}
+
+static nir_variable *
+subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
+{
+   return subgroup_var_sized(shader, state, per_invoc, 32);
 }
 
 static nir_def *
@@ -450,7 +500,7 @@ lower_reduction(nir_builder *b,
    nir_def *value = intr->src[0].ssa;
 
    unsigned bit_size = value->bit_size;
-   assert(bit_size == 32);
+   assert(bit_size == 32 || bit_size == 64);
 
    nir_op reduction_op = nir_intrinsic_reduction_op(intr);
 
@@ -473,13 +523,24 @@ lower_reduction(nir_builder *b,
    nir_def *cluster_num = nir_udiv_imm(b, invocation_id, cluster_size);
    nir_def *cluster_id = nir_umod_imm(b, invocation_id, cluster_size);
 
-   nir_variable *var = subgroup_var(b->shader, state, true);
+   nir_variable *var = subgroup_var_sized(b->shader, state, true, bit_size);
    nir_deref_instr *deref = nir_build_deref_var(b, var);
 
    nir_def *reduction_base =
       nir_imul_imm(b, subgroup_id, ROGUE_MAX_INSTANCES_PER_TASK);
 
-   nir_def *init_val = reduction_op_init_val(reduction_op, b, bit_size);
+   /* That of the size of the result, for values reduced in 32 bits. */
+   nir_def *init_val =
+      reduction_op_init_val(reduction_op, b, intr->def.bit_size);
+   if (intr->def.bit_size != bit_size) {
+      nir_alu_type type =
+         nir_alu_type_get_base_type(nir_op_infos[reduction_op].input_types[0]);
+      init_val = nir_type_convert(b,
+                                  init_val,
+                                  type | intr->def.bit_size,
+                                  type | bit_size,
+                                  nir_rounding_mode_undef);
+   }
 
    nir_variable *i_var =
       nir_local_variable_create(b->impl, glsl_uint_type(), "reduction_iter");
@@ -523,8 +584,10 @@ lower_reduction(nir_builder *b,
    nir_store_var(b, i_var, nir_imm_int(b, 0), 1);
 
    /* Create accumulator. */
-   nir_variable *accum_var =
-      nir_local_variable_create(b->impl, glsl_uint_type(), "reduction_accum");
+   nir_variable *accum_var = nir_local_variable_create(
+      b->impl,
+      bit_size == 64 ? glsl_uint64_t_type() : glsl_uint_type(),
+      "reduction_accum");
    nir_store_var(b, accum_var, init_val, 1);
 
    /* Perform reduction op and accumulate. */
@@ -625,6 +688,38 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
 
    b->cursor = nir_before_instr(&intr->instr);
 
+   /* 8- and 16-bit values go through the subgroup in 32 bits, extended as
+    * the operation reads them.
+    */
+   nir_alu_type small_type = nir_type_invalid;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_reduce:
+   case nir_intrinsic_inclusive_scan:
+   case nir_intrinsic_exclusive_scan:
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_read_invocation:
+      if (intr->def.bit_size >= 32)
+         break;
+
+      small_type = nir_type_uint;
+      if (nir_intrinsic_has_reduction_op(intr)) {
+         nir_op op = nir_intrinsic_reduction_op(intr);
+         small_type =
+            nir_alu_type_get_base_type(nir_op_infos[op].input_types[0]);
+      }
+
+      nir_src_rewrite(&intr->src[0],
+                      nir_type_convert(b,
+                                       intr->src[0].ssa,
+                                       small_type | intr->def.bit_size,
+                                       small_type | 32,
+                                       nir_rounding_mode_undef));
+      break;
+
+   default:
+      break;
+   }
+
    switch (intr->intrinsic) {
    case nir_intrinsic_load_subgroup_size:
       new_def = nir_imm_int(b, info->api_subgroup_size);
@@ -669,6 +764,14 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
 
    default:
       return false;
+   }
+
+   if (small_type != nir_type_invalid) {
+      new_def = nir_type_convert(b,
+                                 new_def,
+                                 small_type | 32,
+                                 small_type | intr->def.bit_size,
+                                 nir_rounding_mode_undef);
    }
 
    nir_def_rewrite_uses(&intr->def, new_def);

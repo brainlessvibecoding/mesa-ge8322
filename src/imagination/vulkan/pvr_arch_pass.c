@@ -32,13 +32,16 @@
 #include "pvr_device_info.h"
 #include "pvr_entrypoints.h"
 #include "pvr_formats.h"
+#include "pvr_framebuffer.h"
 #include "pvr_hw_pass.h"
+#include "pvr_image.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
 #include "pvr_types.h"
 #include "pvr_usc.h"
 #include "util/macros.h"
+#include "util/u_atomic.h"
 #include "vk_alloc.h"
 #include "vk_format.h"
 #include "vk_log.h"
@@ -147,7 +150,9 @@ pvr_subpass_load_op_init(struct pvr_device *device,
                          const VkAllocationCallbacks *allocator,
                          const struct pvr_render_pass *pass,
                          struct pvr_renderpass_hwsetup_render *hw_render,
-                         uint32_t hw_subpass_idx)
+                         uint32_t hw_subpass_idx,
+                         uint32_t force_load_mask,
+                         struct pvr_load_op **const load_op_out)
 {
    const struct pvr_renderpass_hwsetup_subpass *hw_subpass =
       &hw_render->subpasses[hw_subpass_idx];
@@ -200,10 +205,12 @@ pvr_subpass_load_op_init(struct pvr_device *device,
       if (pass->attachments[attachment_idx].sample_count > 1)
          load_op->clears_loads_state.unresolved_msaa_mask |= BITFIELD_BIT(i);
 
-      if (hw_subpass->color_initops[i] == VK_ATTACHMENT_LOAD_OP_LOAD)
+      if (hw_subpass->color_initops[i] == VK_ATTACHMENT_LOAD_OP_LOAD ||
+          (force_load_mask & BITFIELD_BIT(i))) {
          load_op->clears_loads_state.rt_load_mask |= BITFIELD_BIT(i);
-      else if (hw_subpass->color_initops[i] == VK_ATTACHMENT_LOAD_OP_CLEAR)
+      } else if (hw_subpass->color_initops[i] == VK_ATTACHMENT_LOAD_OP_CLEAR) {
          load_op->clears_loads_state.rt_clear_mask |= BITFIELD_BIT(i);
+      }
    }
 
    load_op->is_hw_object = false;
@@ -222,7 +229,7 @@ pvr_subpass_load_op_init(struct pvr_device *device,
       load_op->view_count++;
    }
 
-   hw_render->subpasses[hw_subpass_idx].load_op = load_op;
+   *load_op_out = load_op;
 
    return VK_SUCCESS;
 }
@@ -292,7 +299,8 @@ static VkResult pvr_render_load_op_init(
    const struct pvr_renderpass_hwsetup_render *hw_render,
    uint32_t hw_render_index,
    uint32_t view_index,
-   const struct pvr_per_view_attachment_first_use_info *first_use_info)
+   const struct pvr_per_view_attachment_first_use_info *first_use_info,
+   uint32_t force_load_mask)
 {
    load_op->clears_loads_state.depth_clear_to_reg = PVR_NO_DEPTH_CLEAR_TO_REG;
 
@@ -316,8 +324,10 @@ static VkResult pvr_render_load_op_init(
                                                            first_use_info,
                                                            view_index);
 
-      if (color_init->op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-          multiview_load_op_should_be_clear) {
+      if (force_load_mask & BITFIELD_BIT(i)) {
+         load_op->clears_loads_state.rt_load_mask |= BITFIELD_BIT(i);
+      } else if (color_init->op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+                 multiview_load_op_should_be_clear) {
          load_op->clears_loads_state.rt_clear_mask |= BITFIELD_BIT(i);
       } else if (color_init->op == VK_ATTACHMENT_LOAD_OP_LOAD) {
          load_op->clears_loads_state.rt_load_mask |= BITFIELD_BIT(i);
@@ -373,6 +383,7 @@ static VkResult pvr_render_load_op_state_create(
    const struct pvr_renderpass_hwsetup_render *hw_render,
    uint32_t hw_render_index,
    const struct pvr_per_view_attachment_first_use_info *first_use_info,
+   uint32_t force_load_mask,
    struct pvr_load_op_state **const load_op_state_out)
 {
    const uint32_t view_count = util_bitcount(hw_render->view_mask);
@@ -400,7 +411,8 @@ static VkResult pvr_render_load_op_state_create(
                                        hw_render,
                                        hw_render_index,
                                        view_idx,
-                                       first_use_info);
+                                       first_use_info,
+                                       force_load_mask);
       if (result != VK_SUCCESS)
          goto err_load_op_state_destroy;
 
@@ -598,6 +610,12 @@ pvr_subpass_load_op_cleanup(struct pvr_device *device,
                              allocator,
                              hw_render->subpasses[subpass_idx].load_op);
       }
+
+      if (hw_render->subpasses[subpass_idx].fbc_load_op) {
+         pvr_load_op_destroy(device,
+                             allocator,
+                             hw_render->subpasses[subpass_idx].fbc_load_op);
+      }
    }
 }
 
@@ -608,17 +626,38 @@ pvr_subpass_load_op_setup(struct pvr_device *device,
                           struct pvr_renderpass_hwsetup_render *hw_render)
 {
    for (uint32_t i = 0; i < hw_render->subpass_count; i++) {
-      VkResult result;
+      struct pvr_renderpass_hwsetup_subpass *hw_subpass =
+         &hw_render->subpasses[i];
+      VkResult result = VK_SUCCESS;
 
-      if (!pvr_is_load_op_needed(pass, hw_render, i))
-         continue;
+      if (pvr_is_load_op_needed(pass, hw_render, i)) {
+         result = pvr_subpass_load_op_init(device,
+                                           allocator,
+                                           pass,
+                                           hw_render,
+                                           i,
+                                           0,
+                                           &hw_subpass->load_op);
+      }
 
-      result = pvr_subpass_load_op_init(device, allocator, pass, hw_render, i);
+      /* The variant that loads attachments which may be compressed images,
+       * for render areas that cut their tiles.
+       */
+      if (result == VK_SUCCESS && hw_subpass->fbc_init_mask) {
+         result = pvr_subpass_load_op_init(device,
+                                           allocator,
+                                           pass,
+                                           hw_render,
+                                           i,
+                                           hw_subpass->fbc_init_mask,
+                                           &hw_subpass->fbc_load_op);
+      }
+
       if (result != VK_SUCCESS) {
          /* pvr_subpass_load_op_setup() is responsible for cleaning
           * up all load_ops created in this loop for this hw_render.
           */
-         pvr_subpass_load_op_cleanup(device, allocator, hw_render, i);
+         pvr_subpass_load_op_cleanup(device, allocator, hw_render, i + 1);
          return result;
       }
    }
@@ -647,6 +686,7 @@ static inline VkResult pvr_hw_render_load_ops_setup(
 
    if (hw_render->color_init_count != 0U) {
       struct pvr_load_op_state *load_op_state = NULL;
+      uint32_t fbc_load_mask = 0;
 
       result =
          pvr_render_add_missing_output_register_write(hw_render, allocator);
@@ -659,25 +699,201 @@ static inline VkResult pvr_hw_render_load_ops_setup(
                                                hw_render,
                                                hw_render_idx,
                                                first_use_info,
+                                               0,
                                                &load_op_state);
       if (result != VK_SUCCESS)
          return result;
 
       hw_render->load_op_state = load_op_state;
+
+      if (pvr_device_compresses(device)) {
+         for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
+            const struct pvr_render_pass_attachment *attachment =
+               &pass->attachments[hw_render->color_init[i].index];
+
+            if (hw_render->color_init[i].op != VK_ATTACHMENT_LOAD_OP_LOAD &&
+                attachment->sample_count == 1 &&
+                pvr_image_fbc_raw_format(attachment->vk_format) !=
+                   VK_FORMAT_UNDEFINED) {
+               fbc_load_mask |= BITFIELD_BIT(i);
+            }
+         }
+      }
+
+      if (fbc_load_mask) {
+         result = pvr_render_load_op_state_create(device,
+                                                  allocator,
+                                                  pass,
+                                                  hw_render,
+                                                  hw_render_idx,
+                                                  first_use_info,
+                                                  fbc_load_mask,
+                                                  &load_op_state);
+         if (result != VK_SUCCESS) {
+            pvr_render_load_op_state_destroy(device,
+                                             allocator,
+                                             hw_render->load_op_state);
+            return result;
+         }
+
+         hw_render->fbc_load_op_state = load_op_state;
+      }
    }
 
    result = pvr_subpass_load_op_setup(device, allocator, pass, hw_render);
    if (result != VK_SUCCESS) {
       /* pvr_hw_render_load_ops_setup() is responsible for cleaning up only
-       * one load_op_state for this hw_render.
+       * the load_op_states of this hw_render.
        */
       pvr_render_load_op_state_destroy(device,
                                        allocator,
                                        hw_render->load_op_state);
+      pvr_render_load_op_state_destroy(device,
+                                       allocator,
+                                       hw_render->fbc_load_op_state);
       return result;
    }
 
    return VK_SUCCESS;
+}
+
+static void pvr_hw_render_barrier_render_destroy(
+   struct pvr_device *device,
+   const VkAllocationCallbacks *allocator,
+   struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   struct pvr_renderpass_hwsetup_render *barrier_render =
+      hw_render->barrier_render;
+
+   if (!barrier_render)
+      return;
+
+   pvr_render_load_op_state_destroy(device,
+                                    allocator,
+                                    barrier_render->load_op_state);
+   pvr_arch_destroy_mrt_setup(device, &barrier_render->eot_setup);
+   pvr_arch_destroy_mrt_setup(device, &barrier_render->init_setup);
+   vk_free2(&device->vk.alloc, allocator, barrier_render);
+   hw_render->barrier_render = NULL;
+}
+
+/* Makes hw_render->barrier_render for a render of one subpass, as
+ * pvr_dynamic_render_barrier_render_create() does for dynamic renders.
+ */
+static VkResult pvr_hw_render_barrier_render_create(
+   struct pvr_device *device,
+   const VkAllocationCallbacks *allocator,
+   struct pvr_render_pass *pass,
+   struct pvr_renderpass_hwsetup_render *hw_render,
+   uint32_t hw_render_idx,
+   struct pvr_per_view_attachment_first_use_info *first_use_info)
+{
+   const struct pvr_renderpass_hwsetup_subpass *hw_subpass;
+   const struct pvr_render_subpass *subpass;
+   struct pvr_renderpass_hwsetup_eot_surface *eot_surfaces;
+   struct pvr_renderpass_hwsetup_render *barrier_render;
+   struct pvr_renderpass_colorinit *color_init;
+   uint32_t count = 0;
+   VkResult result;
+
+   if (hw_render->subpass_count != 1)
+      return VK_SUCCESS;
+
+   hw_subpass = &hw_render->subpasses[0];
+   subpass = &pass->subpasses[hw_subpass->index];
+
+   for (uint32_t i = 0; i < subpass->color_count; i++) {
+      if (subpass->color_attachments[i] != VK_ATTACHMENT_UNUSED)
+         count++;
+   }
+
+   VK_MULTIALLOC(ma);
+   vk_multialloc_add(&ma, &barrier_render, __typeof__(*barrier_render), 1);
+   vk_multialloc_add(&ma, &color_init, __typeof__(*color_init), count);
+   vk_multialloc_add(&ma, &eot_surfaces, __typeof__(*eot_surfaces), count);
+   if (!vk_multialloc_zalloc2(&ma,
+                              &device->vk.alloc,
+                              allocator,
+                              VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)) {
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   *barrier_render = *hw_render;
+   barrier_render->color_init = color_init;
+   barrier_render->color_init_count = count;
+   barrier_render->eot_surfaces = eot_surfaces;
+   barrier_render->eot_surface_count = count;
+   barrier_render->pbe_emits = count;
+   barrier_render->load_op_state = NULL;
+   barrier_render->fbc_load_op_state = NULL;
+   barrier_render->barrier_render = NULL;
+
+   result = pvr_arch_mrt_setup_partial_init(device,
+                                            &barrier_render->init_setup,
+                                            count,
+                                            hw_render->output_regs_count,
+                                            hw_render->tile_buffers_count);
+   if (result != VK_SUCCESS)
+      goto err_free_barrier_render;
+
+   result = pvr_arch_mrt_setup_partial_init(device,
+                                            &barrier_render->eot_setup,
+                                            count,
+                                            hw_render->output_regs_count,
+                                            hw_render->tile_buffers_count);
+   if (result != VK_SUCCESS)
+      goto err_destroy_init_setup;
+
+   for (uint32_t i = 0, n = 0; i < subpass->color_count; i++) {
+      const uint32_t index = subpass->color_attachments[i];
+
+      if (index == VK_ATTACHMENT_UNUSED)
+         continue;
+
+      color_init[n] = (struct pvr_renderpass_colorinit){
+         .index = index,
+         .op = VK_ATTACHMENT_LOAD_OP_LOAD,
+      };
+      eot_surfaces[n] = (struct pvr_renderpass_hwsetup_eot_surface){
+         .mrt_idx = n,
+         .attachment_idx = index,
+         .resolve_type = PVR_RESOLVE_TYPE_INVALID,
+         .src_attachment_idx = VK_ATTACHMENT_UNUSED,
+      };
+      barrier_render->init_setup.mrt_resources[n] =
+         hw_subpass->setup.mrt_resources[i];
+      barrier_render->eot_setup.mrt_resources[n] =
+         hw_subpass->setup.mrt_resources[i];
+      n++;
+   }
+
+   if (count) {
+      result = pvr_render_load_op_state_create(device,
+                                               allocator,
+                                               pass,
+                                               barrier_render,
+                                               hw_render_idx,
+                                               first_use_info,
+                                               0,
+                                               &barrier_render->load_op_state);
+      if (result != VK_SUCCESS)
+         goto err_destroy_eot_setup;
+   }
+
+   hw_render->barrier_render = barrier_render;
+
+   return VK_SUCCESS;
+
+err_destroy_eot_setup:
+   pvr_arch_destroy_mrt_setup(device, &barrier_render->eot_setup);
+
+err_destroy_init_setup:
+   pvr_arch_destroy_mrt_setup(device, &barrier_render->init_setup);
+
+err_free_barrier_render:
+   vk_free2(&device->vk.alloc, allocator, barrier_render);
+
+   return result;
 }
 
 static void
@@ -698,6 +914,10 @@ pvr_render_pass_load_ops_cleanup(struct pvr_device *device,
       pvr_render_load_op_state_destroy(device,
                                        allocator,
                                        hw_render->load_op_state);
+      pvr_render_load_op_state_destroy(device,
+                                       allocator,
+                                       hw_render->fbc_load_op_state);
+      pvr_hw_render_barrier_render_destroy(device, allocator, hw_render);
    }
 }
 
@@ -730,6 +950,17 @@ pvr_render_pass_load_ops_setup(struct pvr_device *device,
                                             &first_use_info);
       if (result != VK_SUCCESS)
          goto err_pvr_render_pass_load_ops_cleanup;
+
+      result = pvr_hw_render_barrier_render_create(device,
+                                                   allocator,
+                                                   pass,
+                                                   hw_render,
+                                                   hw_render_idx,
+                                                   &first_use_info);
+      if (result != VK_SUCCESS) {
+         hw_render_idx++;
+         goto err_pvr_render_pass_load_ops_cleanup;
+      }
    }
 
    pvr_per_view_attachment_first_use_info_fini(device,
@@ -824,6 +1055,7 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    vk_object_base_init(&device->vk, &pass->base, VK_OBJECT_TYPE_RENDER_PASS);
+   pass->id = p_atomic_inc_return(&device->render_pass_id);
    pass->attachment_count = pCreateInfo->attachmentCount;
    pass->attachments = attachments;
    pass->subpass_count = pCreateInfo->subpassCount;
@@ -839,6 +1071,7 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
 
       attachment->load_op = desc->loadOp;
       attachment->store_op = desc->storeOp;
+      attachment->initial_layout = desc->initialLayout;
 
       attachment->aspects = vk_format_aspects(desc->format);
       if (attachment->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
@@ -1051,6 +1284,38 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
       }
    }
 
+   pass->begin_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+   pass->end_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+
+   for (uint32_t i = 0; i < pCreateInfo->dependencyCount; i++) {
+      const VkSubpassDependency2 *dep = &pCreateInfo->pDependencies[i];
+      const VkMemoryBarrier2 *barrier =
+         vk_find_struct_const(dep->pNext, MEMORY_BARRIER_2);
+      VkMemoryBarrier2 *pass_barrier;
+
+      if (dep->srcSubpass == VK_SUBPASS_EXTERNAL)
+         pass_barrier = &pass->begin_barrier;
+      else if (dep->dstSubpass == VK_SUBPASS_EXTERNAL)
+         pass_barrier = &pass->end_barrier;
+      else
+         continue;
+
+      /* A VkMemoryBarrier2 in the pNext chain replaces the masks of the
+       * dependency.
+       */
+      if (barrier) {
+         pass_barrier->srcStageMask |= barrier->srcStageMask;
+         pass_barrier->srcAccessMask |= barrier->srcAccessMask;
+         pass_barrier->dstStageMask |= barrier->dstStageMask;
+         pass_barrier->dstAccessMask |= barrier->dstAccessMask;
+      } else {
+         pass_barrier->srcStageMask |= dep->srcStageMask;
+         pass_barrier->srcAccessMask |= dep->srcAccessMask;
+         pass_barrier->dstStageMask |= dep->dstStageMask;
+         pass_barrier->dstAccessMask |= dep->dstAccessMask;
+      }
+   }
+
    pass->max_tilebuffer_count =
       PVR_SPM_LOAD_IN_BUFFERS_COUNT(&device->pdevice->dev_info);
 
@@ -1094,6 +1359,7 @@ void PVR_PER_ARCH(DestroyRenderPass)(VkDevice _device,
    if (!pass)
       return;
 
+   pvr_render_state_cache_remove_pass(device, pass->id);
    pvr_render_pass_load_ops_cleanup(device,
                                     allocator,
                                     pass,

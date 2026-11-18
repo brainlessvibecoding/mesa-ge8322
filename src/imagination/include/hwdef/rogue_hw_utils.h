@@ -154,10 +154,9 @@ rogue_get_isp_num_tiles_xy(const struct pvr_device_info *dev_info,
    *x_out = DIV_ROUND_UP(width * scale_x, tile_samples_x);
    *y_out = DIV_ROUND_UP(height * scale_y, tile_samples_y);
 
-   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format)) {
-      assert(PVR_GET_FEATURE_VALUE(dev_info,
-                                   simple_parameter_format_version,
-                                   0U) == 2U);
+   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
+       PVR_GET_FEATURE_VALUE(dev_info, simple_parameter_format_version, 0U) ==
+          2U) {
       /* Align to a 2x2 tile block. */
       *x_out = ALIGN_POT(*x_out, 2);
       *y_out = ALIGN_POT(*y_out, 2);
@@ -243,6 +242,28 @@ rogue_get_region_header_size(const struct pvr_device_info *dev_info)
    }
 
    return 5;
+}
+
+/* Size in pixels of the screen area that a region header covers. */
+static inline void
+rogue_get_region_size_xy(const struct pvr_device_info *dev_info,
+                         uint32_t *const x_out,
+                         uint32_t *const y_out)
+{
+   uint32_t version;
+
+   if (PVR_FEATURE_VALUE(dev_info, simple_parameter_format_version, &version))
+      version = 0;
+
+   *x_out = PVR_GET_FEATURE_VALUE(dev_info, tile_size_x, 0U);
+   *y_out = PVR_GET_FEATURE_VALUE(dev_info, tile_size_y, 0U);
+
+   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
+       version == 2) {
+      /* One region header per 2x2 tile group. */
+      *x_out *= 2;
+      *y_out *= 2;
+   }
 }
 
 static inline uint32_t

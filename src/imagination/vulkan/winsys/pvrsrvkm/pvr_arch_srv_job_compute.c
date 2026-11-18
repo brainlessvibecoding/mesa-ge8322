@@ -157,6 +157,9 @@ VkResult PVR_PER_ARCH(srv_winsys_compute_submit)(
    int in_fd = -1;
    int fence;
 
+   /* This winsys has no timestamp jobs (features.supports_timestamps). */
+   assert(!submit_info->flags.timestamp);
+
    srv_compute_cmd_init(submit_info, &compute_cmd, dev_info);
 
    if (submit_info->wait) {

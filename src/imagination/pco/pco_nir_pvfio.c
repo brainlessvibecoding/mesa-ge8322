@@ -35,6 +35,9 @@ struct pfo_state {
    /* Src for depth feedback (NULL if unused). */
    nir_def *depth_feedback_src;
 
+   /* Whether the shader can discard or demote fragments. */
+   bool can_discard;
+
    pco_fs_data *fs; /** Fragment-specific data. */
 };
 
@@ -79,10 +82,36 @@ to_pbe_format(nir_builder *b, enum pipe_format format, nir_def **input)
 {
    switch (format) {
    case PIPE_FORMAT_B5G6R5_UNORM:
+   case PIPE_FORMAT_R5G6B5_UNORM:
+   case PIPE_FORMAT_B8G8R8_UNORM:
       return PIPE_FORMAT_R8G8B8_UNORM;
 
+   case PIPE_FORMAT_B8G8R8_SNORM:
+      return PIPE_FORMAT_R8G8B8_SNORM;
+
+   case PIPE_FORMAT_B8G8R8_UINT:
+      return PIPE_FORMAT_R8G8B8_UINT;
+
+   case PIPE_FORMAT_B8G8R8_SINT:
+      return PIPE_FORMAT_R8G8B8_SINT;
+
+   case PIPE_FORMAT_B8G8R8A8_SNORM:
+      return PIPE_FORMAT_R8G8B8A8_SNORM;
+
+   case PIPE_FORMAT_B8G8R8A8_UINT:
+      return PIPE_FORMAT_R8G8B8A8_UINT;
+
+   case PIPE_FORMAT_B8G8R8A8_SINT:
+      return PIPE_FORMAT_R8G8B8A8_SINT;
+
    case PIPE_FORMAT_A4R4G4B4_UNORM:
+   case PIPE_FORMAT_A4B4G4R4_UNORM:
+   case PIPE_FORMAT_B4G4R4A4_UNORM:
+   case PIPE_FORMAT_R4G4B4A4_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
+   case PIPE_FORMAT_R5G5B5A1_UNORM:
+   case PIPE_FORMAT_A1R5G5B5_UNORM:
+   case PIPE_FORMAT_A1B5G5R5_UNORM:
    case PIPE_FORMAT_B8G8R8A8_UNORM:
       return PIPE_FORMAT_R8G8B8A8_UNORM;
 
@@ -93,7 +122,24 @@ to_pbe_format(nir_builder *b, enum pipe_format format, nir_def **input)
       FALLTHROUGH;
 
    case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_B10G10R10A2_UNORM:
       return PIPE_FORMAT_R16G16B16A16_FLOAT;
+
+   case PIPE_FORMAT_R8_SRGB:
+      if (input)
+         *input = nir_fsat(b, *input);
+      return PIPE_FORMAT_R16_FLOAT;
+
+   case PIPE_FORMAT_R8G8_SRGB:
+      if (input)
+         *input = nir_fsat(b, *input);
+      return PIPE_FORMAT_R16G16_FLOAT;
+
+   case PIPE_FORMAT_R8G8B8_SRGB:
+   case PIPE_FORMAT_B8G8R8_SRGB:
+      if (input)
+         *input = nir_fsat(b, *input);
+      return PIPE_FORMAT_R16G16B16_FLOAT;
 
    case PIPE_FORMAT_R11G11B10_FLOAT:
       return PIPE_FORMAT_R16G16B16_FLOAT;
@@ -173,16 +219,30 @@ static nir_def *pack_to_format(nir_builder *b,
    if (util_format_get_max_channel_size(format) == 32)
       return nir_vec(b, input_comps, format_dwords);
 
-   /* Special case: can't be packed with op, need bit-packing instead. */
+   /* Special case: can't be packed with op, need bit-packing instead. The
+    * values are clamped to the channel's range first, as the other packs
+    * saturate: the bit insert alone would keep their low bits.
+    */
    if (util_format_is_pure_integer(format)) {
+      const bool is_uint = util_format_is_pure_uint(format);
+
       for (unsigned u = 0; u < desc->nr_channels; ++u) {
          unsigned dword = desc->channel[u].shift / 32;
          unsigned offset = desc->channel[u].shift % 32;
          unsigned size = desc->channel[u].size;
+         nir_def *value = input_comps[u];
+
+         if (is_uint) {
+            value = nir_umin(b, value, nir_imm_int(b, u_uintN_max(size)));
+         } else {
+            value = nir_imax(b,
+                             nir_imin(b, value, nir_imm_int(b, u_intN_max(size))),
+                             nir_imm_int(b, u_intN_min(size)));
+         }
 
          packed_comps[dword] = nir_bitfield_insert_imm(b,
                                                        packed_comps[dword],
-                                                       input_comps[u],
+                                                       value,
                                                        offset,
                                                        size);
       }
@@ -292,6 +352,26 @@ static nir_def *unpack_from_format(nir_builder *b,
    }
 
    return nir_vec(b, output_comps, components_needed);
+}
+
+/**
+ * \brief Unpacks a vertex attribute from the dwords of its format.
+ *
+ * For vertex attributes that a shader loads itself rather than through the
+ * vertex input registers.
+ *
+ * \param[in] b NIR builder.
+ * \param[in] packed_comps The attribute's dwords.
+ * \param[in] dest_type The type the shader reads it as.
+ * \param[in] format The attribute's format.
+ * \return The attribute as a vec4, missing components filled in.
+ */
+nir_def *pco_nir_unpack_attrib(nir_builder *b,
+                               nir_def *packed_comps[static 4],
+                               nir_alu_type dest_type,
+                               enum pipe_format format)
+{
+   return unpack_from_format(b, packed_comps, dest_type, format, 4);
 }
 
 static inline bool is_processed(nir_intrinsic_instr *intr)
@@ -500,25 +580,67 @@ static bool lower_sample_mask_out(nir_builder *b, nir_intrinsic_instr *intr, UNU
    return true;
 }
 
-bool pco_nir_lower_sample_mask_out(nir_shader *shader)
+bool pco_nir_lower_sample_mask_out(nir_shader *shader, pco_fs_data *fs)
 {
    bool progress = nir_shader_intrinsics_pass(shader, lower_sample_mask_out, nir_metadata_control_flow, NULL);
-   if (progress)
+   if (progress) {
+      fs->uses.per_sample = true;
       return true;
+   }
+
+   /* Without sample shading, and with every sample in the sample mask, the
+    * hardware writes the samples a fragment covers and nothing else, so the
+    * check would pass for every fragment that is not a helper invocation.
+    * Blending sets sample shading, but with one sample a pixel a sample is
+    * the pixel. With more, a shader that runs per sample only for its blend
+    * runs for the samples the fragment does not cover too, but the hardware
+    * writes their outputs nowhere: the check matters there only for writes
+    * to memory.
+    */
+   if (!fs->meta_present.coverage &&
+       (!shader->info.fs.uses_sample_shading ||
+        fs->rasterization_samples == 1 ||
+        (fs->uses.blend_sample_shading && !shader->info.writes_memory))) {
+      return false;
+   }
 
    /* If the sample check isn't present, then add one ourselves. */
    nir_builder b = nir_builder_at(
       nir_before_block(nir_start_block(nir_shader_get_entrypoint(shader))));
 
    insert_sample_check(&b, NULL);
+   fs->uses.per_sample = true;
 
    return true;
+}
+
+static bool can_discard(UNUSED nir_builder *b,
+                        nir_intrinsic_instr *intr,
+                        void *cb_data)
+{
+   bool *found = cb_data;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_demote:
+   case nir_intrinsic_demote_if:
+   case nir_intrinsic_demote_samples:
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+      *found = true;
+      break;
+
+   default:
+      break;
+   }
+
+   return false;
 }
 
 static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
 {
    nir_shader *shader = b->shader;
-   if ((shader->info.writes_memory || state->fs->z_replicate != ~0u) &&
+   if ((shader->info.writes_memory || state->fs->z_replicate != ~0u ||
+        state->fs->depth_clamp) &&
        !state->depth_feedback_src) {
       nir_variable *var_pos = nir_get_variable_with_location(shader,
                                                              nir_var_shader_in,
@@ -554,12 +676,23 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
 
    nir_def *undef = nir_undef(b, 1, 32);
 
-   nir_def *discard_cond = nir_is_helper_invocation(b, 1);
+   /* Without discards, is_helper_invocation is true only for helper
+    * invocations, whose output the hardware does not write: no ISP feedback
+    * is needed then, and the object can be opaque.
+    */
+   nir_def *discard_cond =
+      state->can_discard ? nir_is_helper_invocation(b, 1) : NULL;
 
    /* Drop depth writes and discard cond if early fragment tests. */
    if (shader->info.fs.early_fragment_tests) {
       state->depth_feedback_src = NULL;
       discard_cond = NULL;
+   } else if (state->depth_feedback_src && state->fs->depth_clamp) {
+      nir_def *range = nir_load_depth_clamp_pco(b);
+      state->depth_feedback_src = nir_fclamp(b,
+                                             state->depth_feedback_src,
+                                             nir_channel(b, range, 0),
+                                             nir_channel(b, range, 1));
    } else if (state->depth_feedback_src) {
       /* Clamp depth to [0..1] */
       state->depth_feedback_src = nir_fsat(b, state->depth_feedback_src);
@@ -676,6 +809,48 @@ static bool z_replicate(nir_shader *shader, struct pfo_state *state)
                        .location = state->fs->z_replicate,
                        .num_slots = 1,
                     });
+
+   return true;
+}
+
+/* The tile is written out only at pixels where some object wrote an output
+ * register, so a shader that stores to tile buffers alone rewrites the first
+ * one with its own value, as the load op shaders do; reading it takes a
+ * translucent object.
+ */
+static bool touch_output_reg(nir_shader *shader, pco_fs_data *fs)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   bool tile_buffer_stores = false;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output)
+            continue;
+
+         gl_frag_result location = nir_intrinsic_io_semantics(intr).location;
+         if (location < FRAG_RESULT_DATA0)
+            continue;
+
+         if (!(fs->output_tile_buffers &
+               BITFIELD_BIT(location - FRAG_RESULT_DATA0))) {
+            return false;
+         }
+
+         tile_buffer_stores = true;
+      }
+   }
+
+   if (!tile_buffer_stores)
+      return false;
+
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_dummy_load_store_pco(&b, .base = 0);
+   shader->info.fs.uses_fbfetch_output = true;
 
    return true;
 }
@@ -815,7 +990,7 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
    /* TODO: instead of doing multiple passes, probably better to just cache all
     * the stores
     */
-   if (!shader->info.internal) {
+   if (!shader->info.internal && fs->meta_present.alpha_to_one) {
       progress |= nir_shader_intrinsics_pass(shader,
                                              lower_alpha_to_one,
                                              nir_metadata_control_flow,
@@ -834,19 +1009,52 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
                                           nir_metadata_control_flow,
                                           &state);
 
+   /* An attachment the shader writes no output for keeps its contents only
+    * if the object is not opaque.
+    */
+   if (!shader->info.internal) {
+      uint32_t written = 0;
+
+      util_dynarray_foreach (&state.stores, nir_intrinsic_instr *, store) {
+         gl_frag_result location = nir_intrinsic_io_semantics(*store).location;
+
+         if (location >= FRAG_RESULT_DATA0)
+            written |= BITFIELD_BIT(location - FRAG_RESULT_DATA0);
+      }
+
+      for (gl_frag_result location = FRAG_RESULT_DATA0;
+           location < FRAG_RESULT_MAX;
+           ++location) {
+         if (fs->output_formats[location] != PIPE_FORMAT_NONE &&
+             location != fs->z_replicate &&
+             !(written & BITFIELD_BIT(location - FRAG_RESULT_DATA0))) {
+            fs->uses.unwritten_outputs = true;
+         }
+      }
+   }
+
+   nir_shader_intrinsics_pass(shader,
+                              can_discard,
+                              nir_metadata_all,
+                              &state.can_discard);
+
    /* TODO: Move this check and others to outside the pass to align with
     * rest of the codebase.
     */
    if (!shader->info.internal)
       progress |= lower_isp_fb(&b, &state);
 
-   if (shader->info.fs.early_fragment_tests)
+   /* Without discards no fragment has its stores taken back. */
+   if (shader->info.fs.early_fragment_tests && state.can_discard)
       progress |= handle_early_frag(shader, &state);
 
    progress |= sink_outputs(shader, &state);
 
    if (!shader->info.internal)
       progress |= z_replicate(shader, &state);
+
+   if (!shader->info.internal)
+      progress |= touch_output_reg(shader, fs);
 
    util_dynarray_fini(&state.stores);
    util_dynarray_fini(&state.loads);
@@ -902,8 +1110,25 @@ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs)
    for (unsigned u = 0; u < ARRAY_SIZE(state.attribs); ++u) {
       gl_vert_attrib location = u + VERT_ATTRIB_GENERIC0;
       enum pipe_format format = vs->attrib_formats[location];
-      if (format == PIPE_FORMAT_NONE)
+      if (format == PIPE_FORMAT_NONE) {
+         /* An input without an attribute reads zeros (VK_KHR_maintenance9),
+          * and takes no vertex input registers.
+          */
+         bool unassigned = false;
+         nir_foreach_variable_with_modes_safe (iter_var,
+                                               shader,
+                                               nir_var_shader_in) {
+            if (iter_var->data.location == location) {
+               exec_node_remove(&iter_var->node);
+               unassigned = true;
+            }
+         }
+
+         if (unassigned)
+            state.attribs[u] = nir_imm_zero(&b, 4, 32);
+
          continue;
+      }
 
       /* Update the type of the stored variable, remove any fractional vars. */
       nir_variable *var = NULL;
@@ -991,6 +1216,275 @@ find_psiz_write(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    }
 
    return false;
+}
+
+static bool
+add_psiz_before_emit(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+{
+   if (intr->intrinsic != nir_intrinsic_emit_vertex)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_store_output(b,
+                    nir_imm_float(b, PVR_POINT_SIZE_RANGE_MIN),
+                    nir_imm_int(b, 0),
+                    .base = 0,
+                    .range = 1,
+                    .write_mask = 1,
+                    .component = 0,
+                    .src_type = nir_type_float32,
+                    .io_semantics = (nir_io_semantics){
+                       .location = VARYING_SLOT_PSIZ,
+                       .num_slots = 1,
+                    });
+
+   return true;
+}
+
+/* The UVS bytes that the vertices one geometry shader instance emits may take,
+ * each vertex with the 5 dwords that rasterization adds, as the stock driver
+ * reckons; a GS instance that wrote more lost the vertices past about twice
+ * as much.
+ */
+#define PCO_GS_INSTANCE_UVS_BYTES 0x900
+
+struct gs_parts {
+   unsigned parts;
+   unsigned step;
+   unsigned vertices;
+   nir_def *part; /* This hardware invocation's part. */
+};
+
+static bool lower_gs_emit(nir_builder *b, nir_intrinsic_instr *intr, void *cb)
+{
+   struct gs_parts *parts = cb;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_emit_vertex_with_counter: {
+      unsigned stream = nir_intrinsic_stream_id(intr);
+
+      b->cursor = nir_before_instr(&intr->instr);
+
+      if (parts->parts > 1) {
+         nir_def *first = nir_imul_imm(b, parts->part, parts->step);
+         nir_def *index = nir_isub(b, intr->src[0].ssa, first);
+
+         nir_push_if(b, nir_ult_imm(b, index, parts->vertices));
+         nir_emit_vertex(b, .stream_id = stream);
+         nir_pop_if(b, NULL);
+      } else {
+         nir_emit_vertex(b, .stream_id = stream);
+      }
+
+      break;
+   }
+
+   case nir_intrinsic_end_primitive_with_counter:
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_end_primitive(b, .stream_id = nir_intrinsic_stream_id(intr));
+      break;
+
+   case nir_intrinsic_set_vertex_and_primitive_count:
+      break;
+
+   default:
+      return false;
+   }
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* The output dwords of a geometry shader at most, as its outputs will be laid
+ * out.
+ */
+static unsigned gs_output_size(nir_shader *shader)
+{
+   unsigned size = 0;
+
+   nir_foreach_variable_with_modes (var, shader, nir_var_shader_out) {
+      switch (var->data.location) {
+      case VARYING_SLOT_POS:
+      case VARYING_SLOT_PSIZ:
+      case VARYING_SLOT_VIEWPORT:
+      case VARYING_SLOT_LAYER:
+      case VARYING_SLOT_CLIP_DIST0:
+      case VARYING_SLOT_CLIP_DIST1:
+         size += glsl_count_dword_slots(var->type, false);
+         break;
+
+      default:
+         if (var->data.location >= VARYING_SLOT_VAR0)
+            size += glsl_count_dword_slots(var->type, false);
+         break;
+      }
+   }
+
+   return size;
+}
+
+/**
+ * \brief Geometry shader emit pass.
+ *
+ * Vertices past the shader's maximum are not emitted. Where the output of an
+ * invocation may take more of the UVS than one instance has, the invocation
+ * runs as several hardware invocations, which emit a part of the vertices
+ * each, and the invocation ID is theirs divided by the parts.
+ *
+ * \param[in,out] shader NIR shader.
+ * \param[in,out] gs_data Geometry shader data.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_lower_gs_emit(nir_shader *shader, pco_gs_data *gs_data)
+{
+   assert(shader->info.stage == MESA_SHADER_GEOMETRY);
+
+   const unsigned max_vertices = MAX2(shader->info.gs.vertices_out, 1);
+   const unsigned vertex_bytes = 20 + 4 * gs_output_size(shader);
+   const unsigned instance_vertices = PCO_GS_INSTANCE_UVS_BYTES / vertex_bytes;
+   struct gs_parts parts = {
+      .parts = 1,
+      .step = max_vertices,
+      .vertices = max_vertices,
+   };
+
+   if (max_vertices > instance_vertices) {
+      /* Parts of strips repeat the vertices that the first primitive of the
+       * next part takes from them; triangle strips go on from an even vertex,
+       * which keeps their winding.
+       */
+      unsigned overlap;
+      switch (shader->info.gs.output_primitive) {
+      case MESA_PRIM_TRIANGLE_STRIP:
+         overlap = 2;
+         break;
+      case MESA_PRIM_LINE_STRIP:
+         overlap = 1;
+         break;
+      default:
+         overlap = 0;
+         break;
+      }
+
+      /* Parts of triangle strips step by an even number of vertices, two at
+       * least, so that each part keeps the winding of the strip.
+       */
+      parts.step = instance_vertices - overlap;
+      if (shader->info.gs.output_primitive == MESA_PRIM_TRIANGLE_STRIP)
+         parts.step = MAX2(parts.step & ~1u, 2);
+
+      assert(parts.step > 0);
+
+      parts.parts = DIV_ROUND_UP(max_vertices - overlap, parts.step);
+      parts.vertices = parts.step + overlap;
+   }
+
+   gs_data->parts = parts.parts;
+   gs_data->part_vertices = parts.vertices;
+
+   NIR_PASS(_, shader, nir_lower_gs_intrinsics, 0);
+
+   if (parts.parts > 1) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+      nir_builder b = nir_builder_create(impl);
+
+      /* The invocation ID as the shader knows it. */
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_invocation_id)
+               continue;
+
+            b.cursor = nir_after_instr(instr);
+            nir_def *inv = nir_udiv_imm(&b, &intr->def, parts.parts);
+            nir_def_rewrite_uses_after(&intr->def, inv);
+         }
+      }
+
+      b.cursor = nir_before_impl(impl);
+      parts.part = nir_umod_imm(&b, nir_load_invocation_id(&b), parts.parts);
+   }
+
+   /* The parts emit apart from each other. */
+   if (parts.parts > 1)
+      gs_data->divergent_emits = true;
+
+   return nir_shader_intrinsics_pass(shader,
+                                     lower_gs_emit,
+                                     nir_metadata_none,
+                                     &parts);
+}
+
+/**
+ * \brief Finds whether instances of a geometry shader may emit or end
+ * primitives where others do not.
+ *
+ * Runs before the intrinsics specific to PCO, which the divergence analysis
+ * does not know.
+ *
+ * \param[in,out] shader NIR shader.
+ * \param[in,out] gs_data Geometry shader data.
+ */
+void pco_nir_gs_divergent_emits(nir_shader *shader, pco_gs_data *gs_data)
+{
+   assert(shader->info.stage == MESA_SHADER_GEOMETRY);
+
+   nir_divergence_analysis(shader);
+
+   gs_data->divergent_emits = false;
+   nir_foreach_block (block, nir_shader_get_entrypoint(shader)) {
+      if (!block->divergent)
+         continue;
+
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_emit_vertex ||
+             intr->intrinsic == nir_intrinsic_end_primitive) {
+            gs_data->divergent_emits = true;
+            return;
+         }
+      }
+   }
+}
+
+/**
+ * \brief Geometry shader point size pass.
+ *
+ * Points that a geometry shader emits without a size get the smallest.
+ *
+ * \param[in,out] shader NIR shader.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_point_size_gs(nir_shader *shader)
+{
+   assert(shader->info.stage == MESA_SHADER_GEOMETRY);
+
+   if (shader->info.gs.output_primitive != MESA_PRIM_POINTS)
+      return false;
+
+   nir_intrinsic_instr *psiz_write = NULL;
+   nir_shader_intrinsics_pass(shader,
+                              find_psiz_write,
+                              nir_metadata_all,
+                              &psiz_write);
+   if (psiz_write)
+      return false;
+
+   nir_get_variable_with_location(shader,
+                                  nir_var_shader_out,
+                                  VARYING_SLOT_PSIZ,
+                                  glsl_float_type());
+
+   return nir_shader_intrinsics_pass(shader,
+                                     add_psiz_before_emit,
+                                     nir_metadata_control_flow,
+                                     NULL);
 }
 
 static inline nir_xfb_output_info *
@@ -1309,7 +1803,12 @@ swap_clip_cull_load(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
 bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer)
 {
-   if (producer->info.stage != MESA_SHADER_VERTEX ||
+   /* The fragment shader reads them from the last stage before it; a
+    * pipeline without one has no consumer.
+    */
+   if ((producer->info.stage != MESA_SHADER_VERTEX &&
+        producer->info.stage != MESA_SHADER_TESS_EVAL &&
+        producer->info.stage != MESA_SHADER_GEOMETRY) ||
        (consumer && consumer->info.stage != MESA_SHADER_FRAGMENT)) {
       return false;
    }

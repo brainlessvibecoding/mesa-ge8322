@@ -22,6 +22,8 @@
 #include <assert.h>
 #include <stdbool.h>
 
+#define PCO_PRED_EXEC_MAX_INSTRS 16U
+
 pco_ref pco_emc_ref(pco_func *func, pco_builder *b)
 {
    if (pco_ref_is_null(func->emc)) {
@@ -93,6 +95,15 @@ static inline bool body_has_non_preds(struct list_head *body)
    return last_instr->op == PCO_OP_BR;
 }
 
+static inline unsigned body_num_instrs(struct list_head *body)
+{
+   if (list_is_empty(body))
+      return 0;
+
+   pco_block *block = pco_cf_node_as_block(pco_cf_node_head(body));
+   return list_length(&block->instrs);
+}
+
 static inline bool can_pred_exec(pco_if *pif)
 {
    if (PCO_DEBUG(NO_PRED_CF))
@@ -110,6 +121,13 @@ static inline bool can_pred_exec(pco_if *pif)
     */
    if (body_has_non_preds(&pif->then_body) ||
        body_has_non_preds(&pif->else_body))
+      return false;
+
+   /* Skip if the bodies are long: predicated, both run for every instance,
+    * while a branch skips a body that no instance takes.
+    */
+   if (body_num_instrs(&pif->then_body) + body_num_instrs(&pif->else_body) >
+       PCO_PRED_EXEC_MAX_INSTRS)
       return false;
 
    return true;
@@ -236,10 +254,13 @@ static inline void lower_if(pco_if *pif, pco_func *func)
    /* If we only have an else body, invert the condition and bodies. */
    bool invert_cond = false;
    if (!has_then && has_else) {
-      struct list_head temp;
-      memcpy(&temp, &pif->then_body, sizeof(pif->then_body));
-      memcpy(&pif->then_body, &pif->else_body, sizeof(pif->else_body));
-      memcpy(&pif->else_body, &pif->then_body, sizeof(pif->then_body));
+      list_replace(&pif->else_body, &pif->then_body);
+      list_inithead(&pif->else_body);
+
+      pco_foreach_cf_node_in_if_then (cf_node, pif) {
+         cf_node->flag = PCO_CF_NODE_FLAG_IF_THEN;
+      }
+
       invert_cond = true;
 
       has_then = true;

@@ -125,6 +125,15 @@ poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B, uint align_B)
                                 size_B + align_B);
    offs = align(offs, align_B);
 
+#ifdef POLY_HEAP_OVERFLOW_SINK
+   /* The driver keeps a sink behind the heap: what does not fit is written
+    * there, and the work it belongs to draws garbage instead of writing past
+    * the heap.
+    */
+   if (offs + size_B > heap->size)
+      return heap->size;
+#endif
+
    /* Use printf+abort because assert is stripped from release builds. */
    if (heap->bottom >= heap->size) {
       printf(

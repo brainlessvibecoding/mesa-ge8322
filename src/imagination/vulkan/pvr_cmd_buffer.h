@@ -20,6 +20,7 @@
 #include "pvr_framebuffer.h"
 #include "pvr_job_render.h"
 #include "pvr_hw_pass.h"
+#include "pvr_pds.h"
 #include "pvr_types.h"
 
 #include "util/perf/u_trace.h"
@@ -63,6 +64,9 @@ struct pvr_transfer_cmd_surface {
    enum pvr_memlayout mem_layout;
 
    uint32_t sample_count;
+
+   /* Frame buffer compression in 8x8 tiles. */
+   bool fbc;
 };
 
 struct pvr_rect_mapping {
@@ -142,6 +146,12 @@ struct pvr_dynamic_render_info {
    struct usc_mrt_setup *mrt_setup;
 
    struct pvr_renderpass_hwsetup_render hw_render;
+
+   /* The render as barriers inside it store and load it through its
+    * attachments: every colour attachment stored whole, unresolved, and
+    * loaded back. Made at the first such barrier.
+    */
+   struct pvr_renderpass_hwsetup_render *barrier_render;
 };
 
 struct pvr_sub_cmd_gfx {
@@ -170,18 +180,30 @@ struct pvr_sub_cmd_gfx {
     * current render.
     */
    bool barrier_load;
+   /* The barrier store and load go through the attachments themselves, as
+    * dr_info->barrier_render has them, rather than the scratch buffer: where
+    * shaders read multisampled colour attachments from memory.
+    */
+   bool barrier_store_attachments;
+   bool barrier_load_attachments;
 
    const struct pvr_query_pool *query_pool;
    struct util_dynarray sec_query_indices;
 
+   /* Of a secondary command buffer that continues a render: the timestamps
+    * it asked for (struct pvr_timestamp_write), which the primary writes
+    * after its graphics sub command.
+    */
+   struct util_dynarray sec_timestamps;
+
    /* Control stream builder object */
    struct pvr_csb control_stream;
 
-   struct pvr_bo *multiview_ctrl_stream;
+   struct pvr_suballoc_bo *multiview_ctrl_stream;
    uint32_t multiview_ctrl_stream_stride;
 
    /* Required iff pvr_sub_cmd_gfx_requires_split_submit() returns true. */
-   struct pvr_bo *terminate_ctrl_stream;
+   struct pvr_suballoc_bo *terminate_ctrl_stream;
 
    uint32_t hw_render_idx;
 
@@ -206,6 +228,11 @@ struct pvr_sub_cmd_gfx {
     */
    bool vertex_uses_texture_rw;
 
+   /* True if any vertex or geometry shader used in this sub command reads
+    * through the TPU.
+    */
+   bool vertex_uses_smp_reads;
+
    /* True if any fragment shader used in this sub command contains
     * both texture reads and texture writes.
     */
@@ -226,8 +253,51 @@ struct pvr_sub_cmd_gfx {
    bool multiview_enabled;
    bool view_index_wanted;
 
+   /* One render per layer of a render of several layers, the layer_count
+    * layers being the views, which view_mask does not hold: the sub command
+    * draws with vertex shaders that write gl_Layer
+    * (pco_vs_data::layer_per_view).
+    */
+   bool layered;
+   uint32_t layer_count;
+
+   /* Of a secondary command buffer, which does not know the render's layers:
+    * the sub command draws with such vertex shaders, so the primary's sub
+    * command that executes it is layered.
+    */
+   bool layer_per_view_draws;
+
+   /* The sub command has drawn nothing but the render's initial clears, which
+    * left init_clear_transfers transfers at the end of the command buffer's
+    * deferred clears for the layers after the first.
+    */
+   bool init_clears_only;
+   uint32_t init_clear_transfers;
+
    /* Recorded deferred RTA clears for secondary command buffers */
    struct util_dynarray unbound_deferred_clears;
+
+   /* Compute sub commands, not on the command buffer's list, with the work of
+    * the emulated tessellation of the draws, which run before the render, one
+    * after the other: tess_setup resets the tessellation heap and has the
+    * setup kernels of indirect draws, whose results the compute data master
+    * reads as work group counts in tess_compute, which needs them written by
+    * an earlier job.
+    */
+   struct pvr_sub_cmd *tess_setup;
+   struct pvr_sub_cmd *tess_compute;
+
+   /* tess_setup resets the tessellation heap, so it waits for the geometry
+    * work before it, which may still read what is there.
+    */
+   bool tess_resets_heap;
+
+   /* The tessellation sub commands of the secondary command buffers executed
+    * in the render (struct pvr_sub_cmd *, owned by them), which run after
+    * tess_setup and tess_compute.
+    */
+   struct util_dynarray tess_sec_setups;
+   struct util_dynarray tess_sec_computes;
 };
 
 struct pvr_sub_cmd_compute {
@@ -243,7 +313,16 @@ struct pvr_sub_cmd_compute {
 
    bool uses_barrier;
 
+   /* True if any shader used in this sub command reads through the TPU. */
+   bool uses_smp_reads;
+
    bool pds_sw_barrier_requires_clearing;
+
+   /* A query sub command that writes a timestamp to this query of this pool
+    * instead of running a compute program, or NULL.
+    */
+   struct pvr_query_pool *timestamp_pool;
+   uint32_t timestamp_query;
 };
 
 struct pvr_sub_cmd_transfer {
@@ -410,7 +489,12 @@ struct pvr_deferred_cs_command {
       struct {
          struct pvr_ppp_dbsc state;
 
-         uint32_t *vdm_state;
+         /* The deferred control stream with the VDM state words reserved for
+          * the state update, and their offset in it: the stream's memory
+          * moves as it grows.
+          */
+         struct pvr_csb *csb;
+         uint32_t vdm_state_offset;
       } dbsc;
 
       struct {
@@ -419,12 +503,30 @@ struct pvr_deferred_cs_command {
          struct pvr_suballoc_bo *ppp_cs_bo;
          uint32_t patch_offset;
       } dbsc2;
+
+      /* An ISP control word whose visibility register belongs to the occlusion
+       * query that the primary command buffer has active, if any.
+       */
+      struct {
+         uint32_t control;
+
+         struct pvr_suballoc_bo *ppp_cs_bo;
+         uint32_t patch_offset;
+         uint32_t word_count;
+
+         /* For a deferred control stream, the VDM state words that point at
+          * the state update, which is copied with the control word set.
+          */
+         struct pvr_csb *csb;
+         uint32_t vdm_state_offset;
+      } ispctl;
    };
 };
 
 struct pvr_cmd_buffer_draw_state {
    uint32_t base_instance;
    uint32_t base_vertex;
+   uint32_t draw_index;
    bool draw_indirect;
    bool draw_indexed;
 };
@@ -434,6 +536,16 @@ struct pvr_push_constants {
    unsigned bytes_updated;
    pvr_dev_addr_t dev_addr;
    bool dirty;
+};
+
+/* Spill or scratch memory: a block for each instance the USCs can hold, at
+ * the instance's local address instance number. No two instances that run at
+ * the same time have the same number, so the shaders of a command buffer share
+ * one, with the largest block that any of them needed so far.
+ */
+struct pvr_instance_mem {
+   struct pvr_suballoc_bo *bo;
+   uint32_t block_size;
 };
 
 struct pvr_xfb_binding {
@@ -475,6 +587,10 @@ struct pvr_cmd_buffer_state {
    /* Pipeline binding. */
    const struct pvr_graphics_pipeline *gfx_pipeline;
 
+   /* The variant of the pipeline's fragment shader the draws use. */
+   const struct pvr_fragment_shader_state *fs_state;
+   const pco_data *fs_data;
+
    const struct pvr_compute_pipeline *compute_pipeline;
 
    struct pvr_render_pass_info render_pass_info;
@@ -484,6 +600,11 @@ struct pvr_cmd_buffer_state {
    struct pvr_ppp_state ppp_state;
 
    struct ROGUE_TA_STATE_HEADER emit_header;
+
+   /* Timestamps asked for in the current graphics sub command, written after
+    * it: struct pvr_timestamp_write.
+    */
+   struct util_dynarray timestamps;
 
    struct pvr_vertex_binding vertex_bindings[PVR_MAX_VERTEX_INPUT_BINDINGS];
 
@@ -519,11 +640,15 @@ struct pvr_cmd_buffer_state {
 
       bool isp_userpass : 1;
 
+      /* The draw uses the other variant of the pipeline's fragment shader. */
+      bool fs_variant : 1;
+
       /* Some draw state needs to be tracked for changes between draw calls
        * i.e. if we get a draw with baseInstance=0, followed by a call with
        * baseInstance=1 that needs to cause us to select a different PDS
        * attrib program and update the BASE_INSTANCE PDS const. If only
-       * baseInstance changes then we just have to update the data section.
+       * baseInstance or the draw index changes then we just have to update
+       * the data section.
        */
       bool draw_base_instance : 1;
       bool draw_variant : 1;
@@ -547,6 +672,13 @@ struct pvr_cmd_buffer_state {
    bool vis_test_enabled;
    uint32_t vis_reg;
 
+   /* A secondary command buffer that may be executed while the primary has an
+    * occlusion query active, and whether its visibility register is the one
+    * of that query, set in vkCmdExecuteCommands().
+    */
+   bool vis_test_inherited;
+   bool vis_reg_inherited;
+
    struct util_dynarray query_indices;
 
    uint32_t max_shared_regs;
@@ -559,6 +691,18 @@ struct pvr_cmd_buffer_state {
 
    uint32_t pds_fragment_descriptor_data_offset;
    uint32_t pds_compute_descriptor_data_offset;
+
+   /* Emulated tessellation. */
+   struct {
+      /* The parameter block of the draw being recorded. */
+      pvr_dev_addr_t params;
+
+      /* Whether the tessellation heap is reset in the command buffer yet. */
+      bool heap_reset;
+   } tess;
+
+   struct pvr_instance_mem spill_mem;
+   struct pvr_instance_mem scratch_mem;
 };
 
 /* Do not change this. This is the format used for the depth_bias_array
@@ -610,6 +754,20 @@ struct pvr_cmd_buffer {
    /* List of pvr_bo structs associated with this cmd buffer. */
    struct list_head bo_list;
 
+   /* Small uploads to the general and PDS heaps are carved out of a larger
+    * sub-allocation of the heap at a time, which is on bo_list; the
+    * sub-allocations handed out for them come from upload_views and are
+    * never freed on their own.
+    */
+   struct {
+      struct pvr_suballoc_bo *bo;
+      uint32_t offset;
+   } upload_streams[2];
+   struct linear_ctx *upload_views;
+
+   /* Render states of the dynamic renders recorded, a reference each. */
+   struct util_dynarray render_states;
+
    struct list_head sub_cmds;
 
    /* U-trace integration */
@@ -639,6 +797,44 @@ pvr_cmd_buffer_set_error_unwarned(struct pvr_cmd_buffer *cmd_buffer,
    return error;
 }
 
+/* The views of a sub command are those of view_mask, or the layers of a
+ * layered one.
+ */
+static inline uint32_t
+pvr_sub_cmd_gfx_view_end(const struct pvr_sub_cmd_gfx *const sub_cmd)
+{
+   return sub_cmd->layered ? sub_cmd->layer_count
+                           : util_last_bit(sub_cmd->view_mask);
+}
+
+static inline bool
+pvr_sub_cmd_gfx_has_view(const struct pvr_sub_cmd_gfx *const sub_cmd,
+                         uint32_t view_index)
+{
+   return sub_cmd->layered || (sub_cmd->view_mask & BITFIELD_BIT(view_index));
+}
+
+#define pvr_sub_cmd_gfx_foreach_view(sub_cmd, view_index)                     \
+   for (uint32_t view_index = 0;                                              \
+        view_index < pvr_sub_cmd_gfx_view_end(sub_cmd);                       \
+        view_index++)                                                         \
+      if (!pvr_sub_cmd_gfx_has_view(sub_cmd, view_index)) {                   \
+      } else
+
+/* A dynamic render of several layers without multiview renders each layer
+ * as a view, all through one RT dataset (job.view_state.single_rt_dataset),
+ * so the geometry of a part that suspends it cannot wait for the fragment
+ * jobs of the part that resumes it in another command buffer: the views'
+ * primitives would collect in the one dataset. Each such part runs its
+ * fragment jobs and stores the attachments, and the part that resumes the
+ * render loads them.
+ */
+static inline bool
+pvr_render_ends_at_suspend(const struct pvr_render_state *rstate)
+{
+   return rstate->layers > 1;
+}
+
 static inline bool pvr_sub_cmd_gfx_requires_split_submit(
    const struct pvr_sub_cmd_gfx *const sub_cmd)
 {
@@ -648,7 +844,8 @@ static inline bool pvr_sub_cmd_gfx_requires_split_submit(
 VkResult
 pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
                                              uint32_t src_stage_mask,
-                                             uint32_t dst_stage_mask);
+                                             uint32_t dst_stage_mask,
+                                             bool through_attachments);
 
 #define PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer)                  \
    do {                                                                      \
@@ -706,6 +903,14 @@ VkResult PVR_PER_ARCH(cmd_buffer_upload_general)(
 #   define pvr_arch_cmd_buffer_upload_general \
       PVR_PER_ARCH(cmd_buffer_upload_general)
 
+VkResult PVR_PER_ARCH(cmd_buffer_get_instance_mem)(
+   struct pvr_cmd_buffer *const cmd_buffer,
+   struct pvr_instance_mem *const mem,
+   uint32_t block_size);
+
+#   define pvr_arch_cmd_buffer_get_instance_mem \
+      PVR_PER_ARCH(cmd_buffer_get_instance_mem)
+
 VkResult PVR_PER_ARCH(cmd_buffer_upload_pds)(
    struct pvr_cmd_buffer *const cmd_buffer,
    const uint32_t *data,
@@ -719,6 +924,14 @@ VkResult PVR_PER_ARCH(cmd_buffer_upload_pds)(
 
 #   define pvr_arch_cmd_buffer_upload_pds PVR_PER_ARCH(cmd_buffer_upload_pds)
 
+VkResult PVR_PER_ARCH(eot_cache_init)(struct pvr_device *device);
+
+#   define pvr_arch_eot_cache_init PVR_PER_ARCH(eot_cache_init)
+
+void PVR_PER_ARCH(eot_cache_finish)(struct pvr_device *device);
+
+#   define pvr_arch_eot_cache_finish PVR_PER_ARCH(eot_cache_finish)
+
 VkResult
    PVR_PER_ARCH(cmd_buffer_start_sub_cmd)(struct pvr_cmd_buffer *cmd_buffer,
                                           enum pvr_sub_cmd_type type);
@@ -728,6 +941,11 @@ VkResult
 
 VkResult
    PVR_PER_ARCH(cmd_buffer_end_sub_cmd)(struct pvr_cmd_buffer *cmd_buffer);
+
+VkResult PVR_PER_ARCH(cmd_buffer_set_layered)(struct pvr_cmd_buffer *cmd_buffer,
+                                              bool layer_per_view);
+
+#   define pvr_arch_cmd_buffer_set_layered PVR_PER_ARCH(cmd_buffer_set_layered)
 
 #   define pvr_arch_cmd_buffer_end_sub_cmd PVR_PER_ARCH(cmd_buffer_end_sub_cmd)
 

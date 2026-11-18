@@ -173,6 +173,15 @@ lower_tex_derefs(nir_builder *b, nir_tex_instr *tex, pco_common_data *common)
    return progress;
 }
 
+/* Whether a sample index is the fragment's own sample. */
+static bool is_sample_id(nir_src src)
+{
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(src.ssa, 0));
+
+   return nir_def_is_intrinsic(s.def) &&
+          nir_scalar_intrinsic_op(s) == nir_intrinsic_load_sample_id;
+}
+
 static bool
 lower_image_derefs(nir_builder *b, nir_intrinsic_instr *intr, pco_data *data)
 {
@@ -195,15 +204,28 @@ lower_image_derefs(nir_builder *b, nir_intrinsic_instr *intr, pco_data *data)
              image_dim == GLSL_SAMPLER_DIM_SUBPASS_MS;
 
    if (ia) {
+      /* Depth and stencil read locally in dynamic rendering have no index,
+       * and are read from memory like input attachments that are not on chip.
+       */
       unsigned ia_idx = var->data.index;
-      bool onchip = data->fs.ia_formats[ia_idx] != PIPE_FORMAT_NONE;
+      bool onchip = ia_idx < ARRAY_SIZE(data->fs.ia_formats) &&
+                    data->fs.ia_formats[ia_idx] != PIPE_FORMAT_NONE;
 
-      bool is_stencil = data->fs.ia_has_stencil & BITFIELD_BIT(ia_idx);
+      bool is_stencil = onchip &&
+                        (data->fs.ia_has_stencil & BITFIELD_BIT(ia_idx));
       is_stencil &= glsl_get_sampler_result_type(glsl_without_array_or_matrix(
                        var->type)) != GLSL_TYPE_FLOAT;
       onchip &= !is_stencil;
 
+      /* A fragment reads its own sample on chip; other samples of an
+       * attachment read locally are read from memory.
+       */
+      if (data->fs.local_read && image_dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
+         onchip &= is_sample_id(intr->src[2]);
+
       if (onchip) {
+         data->fs.uses.ia_onchip = true;
+
          nir_def *elem = array_elem_from_deref(b, deref);
          nir_def *index = nir_vec4(b,
                                    nir_imm_int(b, desc_set),

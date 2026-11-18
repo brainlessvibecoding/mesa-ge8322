@@ -4,6 +4,7 @@
  */
 #include "pvr_ycbcr.h"
 
+#include "pvr_device_info.h"
 #include "util/macros.h"
 
 /* number of slots occupied */
@@ -85,7 +86,9 @@ static const uint16_t YCBCR_2020[] = {
 #define fill_slot(table, entry) \
    memcpy(&table->slots[PVR_YCBCR_SLOT_##entry].value, entry, sizeof(entry))
 
-void pvr_setup_static_yuv_csc_table(uint8_t *map, uint64_t offset)
+void pvr_setup_static_yuv_csc_table(const struct pvr_device_info *dev_info,
+                                    uint8_t *map,
+                                    uint64_t offset)
 {
    struct pvr_ycbcr_csc_table *table =
       (struct pvr_ycbcr_csc_table *)(&map[offset]);
@@ -98,4 +101,17 @@ void pvr_setup_static_yuv_csc_table(uint8_t *map, uint64_t offset)
    fill_slot(table, YCBCR_601);
    fill_slot(table, YCBCR_2020_FULL);
    fill_slot(table, YCBCR_2020);
+
+   /* Without tpu_image_state_v2 the TPU takes 13-bit values with 9 fractional
+    * bits, not 16-bit values with 13.
+    */
+   if (!PVR_HAS_FEATURE(dev_info, tpu_image_state_v2)) {
+      for (unsigned s = 0; s < PVR_YCBCR_SLOTS; s++) {
+         for (unsigned i = 0; i < ARRAY_SIZE(table->slots[s].value); i++) {
+            const int16_t value = table->slots[s].value[i];
+
+            table->slots[s].value[i] = ((value + 8) >> 4) & BITFIELD_MASK(13);
+         }
+      }
+   }
 }

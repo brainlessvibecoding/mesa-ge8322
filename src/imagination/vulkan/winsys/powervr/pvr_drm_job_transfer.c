@@ -34,6 +34,7 @@
 #include "pvr_winsys.h"
 #include "pvr_winsys_helper.h"
 #include "util/macros.h"
+#include "util/u_atomic.h"
 #include "vk_alloc.h"
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
@@ -119,6 +120,9 @@ static uint32_t pvr_winsys_transfer_flags_to_drm(
    if (ws_flags->use_single_core)
       flags |= DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_SINGLE_CORE;
 
+   if (ws_flags->fbdc_invalidate)
+      flags |= DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_FBDC_INVALIDATE;
+
    return flags;
 }
 
@@ -171,10 +175,16 @@ VkResult pvr_drm_winsys_transfer_submit(
       };
    }
 
+   const uint32_t ticket = p_atomic_inc_return(&ctx->ws->job_submit_tickets);
+
    /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
-   return pvr_ioctlf(drm_ws->base.render_fd,
-                     DRM_IOCTL_PVR_SUBMIT_JOBS,
-                     &args,
-                     VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                     "Failed to submit transfer job");
+   VkResult result = pvr_ioctlf(drm_ws->base.render_fd,
+                                DRM_IOCTL_PVR_SUBMIT_JOBS,
+                                &args,
+                                VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                                "Failed to submit transfer job");
+   if (result == VK_SUCCESS)
+      pvr_winsys_job_submitted(ctx->ws, ticket);
+
+   return result;
 }

@@ -318,6 +318,7 @@ ForEachMacros: [
   'pvr_foreach_supported_tex_format_',
   'pvr_foreach_supported_tex_format_compressed',
   'pvr_foreach_supported_tex_format_compressed_',
+  'pvr_sub_cmd_gfx_foreach_view',
   'rb_tree_foreach',
   'rb_tree_foreach_safe',
   'u_foreach_bit',

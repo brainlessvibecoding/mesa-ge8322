@@ -234,7 +234,9 @@ pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
 {
    enum pipe_format format = vk_format_to_pipe_format(vk_format);
    if (format < pdevice->formats.count &&
-       pdevice->formats.formats[format].bind != 0) {
+       pdevice->formats.formats[format].bind != 0 &&
+       (util_format_description(format)->layout != UTIL_FORMAT_LAYOUT_ASTC ||
+        PVR_HAS_FEATURE(&pdevice->dev_info, astc))) {
       return &pdevice->formats.formats[format];
    }
 
@@ -283,7 +285,18 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
          }
 
          if (ycbcr_info) {
-            flags |= VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT;
+            flags |= VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT |
+                     VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT;
+
+            /* Packed 4:2:2 chroma, in the luma plane, is not filtered
+             * linearly as the conversion asks.
+             */
+            if (ycbcr_info->n_planes > 1)
+               flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
+
+            /* The texture state has an address for each plane. */
+            if (ycbcr_info->n_planes > 1)
+               flags |= VK_FORMAT_FEATURE_2_DISJOINT_BIT;
          } else {
             flags |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
          }
@@ -292,14 +305,29 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                   VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
                   VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
 
+         /* Images in linear tiling have one level, one layer and one slice,
+          * and the TPU filters them as it does those in optimal tiling.
+          */
          if (!vk_format_is_int(vk_format) &&
              !vk_format_is_depth_or_stencil(vk_format) &&
              first_component_size < 32) {
-            flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_2D_BIT_IMG;
+            flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                     VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_2D_BIT_IMG;
          }
 
          if (ycbcr_info) {
-            flags |= VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT;
+            flags |= VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT |
+                     VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT;
+
+            /* Packed 4:2:2 chroma, in the luma plane, is not filtered
+             * linearly as the conversion asks.
+             */
+            if (ycbcr_info->n_planes > 1)
+               flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
+
+            /* The texture state has an address for each plane. */
+            if (ycbcr_info->n_planes > 1)
+               flags |= VK_FORMAT_FEATURE_2_DISJOINT_BIT;
          } else {
             flags |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
          }
@@ -332,10 +360,14 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
 
       if (vk_format_has_stencil(vk_format))
          flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT;
-
-      if (pvr_format->bind & PVR_BIND_STORAGE_IMAGE)
-         flags |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT;
    }
+
+   /* Image loads and stores go through the TPU, which addresses linear images
+    * too. Image atomics compute twiddled addresses, so they stay with optimal
+    * tiling.
+    */
+   if (pvr_format->bind & PVR_BIND_STORAGE_IMAGE)
+      flags |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT;
 
    if (flags & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT) {
       flags |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
@@ -390,7 +422,7 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
 
    assert(pvr_format->bind != 0);
 
-   if (!vk_format_is_color(vk_format))
+   if (!vk_format_is_color(vk_format) || vk_format_get_ycbcr_info(vk_format))
       return 0;
 
    desc = vk_format_description(vk_format);
@@ -406,9 +438,7 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
 
    if (desc->layout == UTIL_FORMAT_LAYOUT_PLAIN &&
        desc->colorspace == UTIL_FORMAT_COLORSPACE_RGB) {
-      if (desc->is_array && vk_format != VK_FORMAT_R32G32B32_UINT &&
-          vk_format != VK_FORMAT_R32G32B32_SINT &&
-          vk_format != VK_FORMAT_R32G32B32_SFLOAT) {
+      if (desc->is_array) {
          flags |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
       } else if (vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
                  vk_format == VK_FORMAT_A2B10G10R10_UINT_PACK32) {
@@ -424,35 +454,14 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
                VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
    }
 
-   switch (vk_format) {
-   case VK_FORMAT_R8G8B8A8_UNORM:
-   case VK_FORMAT_R8G8B8A8_SNORM:
-   case VK_FORMAT_R8G8B8A8_UINT:
-   case VK_FORMAT_R8G8B8A8_SINT:
-   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
-   case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
-   case VK_FORMAT_A8B8G8R8_UINT_PACK32:
-   case VK_FORMAT_A8B8G8R8_SINT_PACK32:
-   case VK_FORMAT_R16G16B16A16_UINT:
-   case VK_FORMAT_R16G16B16A16_SINT:
-   case VK_FORMAT_R16G16B16A16_SFLOAT:
-   case VK_FORMAT_R32_SFLOAT:
-   case VK_FORMAT_R32G32_UINT:
-   case VK_FORMAT_R32G32_SINT:
-   case VK_FORMAT_R32G32_SFLOAT:
-   case VK_FORMAT_R32G32B32A32_UINT:
-   case VK_FORMAT_R32G32B32A32_SINT:
-   case VK_FORMAT_R32G32B32A32_SFLOAT:
+   /* Storage texel buffers are read and written like storage images, through
+    * a texture state of the same format.
+    */
+   if (pvr_format->bind & PVR_BIND_STORAGE_IMAGE)
       flags |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT;
-      break;
 
-   case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+   if (vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32)
       flags |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
-      break;
-
-   default:
-      break;
-   }
 
    if (flags & VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT) {
       flags |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
@@ -492,7 +501,7 @@ static void pvr_get_drm_format_modifier_properties_list(
 
       vk_outarray_append_typed(VkDrmFormatModifierPropertiesEXT, &out, mp) {
          mp->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
-         mp->drmFormatModifierPlaneCount = 1;
+         mp->drmFormatModifierPlaneCount = vk_format_get_plane_count(vk_format);
          mp->drmFormatModifierTilingFeatures =
             vk_format_features2_to_features(linear_features);
       }
@@ -507,7 +516,7 @@ static void pvr_get_drm_format_modifier_properties_list(
 
       vk_outarray_append_typed(VkDrmFormatModifierProperties2EXT, &out, mp) {
          mp->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
-         mp->drmFormatModifierPlaneCount = 1;
+         mp->drmFormatModifierPlaneCount = vk_format_get_plane_count(vk_format);
          mp->drmFormatModifierTilingFeatures = linear_features;
       }
       break;
@@ -612,11 +621,6 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       goto err_unsupported_format;
    }
 
-   if (info->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) {
-      result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
-      goto err_unsupported_format;
-   }
-
    if (tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *drm_format_mod_info =
          vk_find_struct_const(info->pNext,
@@ -634,6 +638,16 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
    tiling_features2 =
       pvr_get_image_format_features2(pdevice, info->format, tiling);
    if (tiling_features2 == 0) {
+      result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      goto err_unsupported_format;
+   }
+
+   /* The planes of a YUV image are laid out by the first plane's stride, not
+    * as images of their plane formats are, so they cannot alias those.
+    */
+   if (vk_format_get_plane_count(info->format) > 1 &&
+       (info->flags & VK_IMAGE_CREATE_DISJOINT_BIT) &&
+       (info->flags & VK_IMAGE_CREATE_ALIAS_BIT)) {
       result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
       goto err_unsupported_format;
    }
@@ -758,9 +772,11 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
 
    /* The spec says maxMipLevels may be 1 when tiling is VK_IMAGE_TILING_LINEAR
     * or VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, so for simplicity don't
-    * support miplevels for these tilings.
+    * support miplevels for these tilings. The texture state of YUV formats has
+    * no levels.
     */
-   if (tiling == VK_IMAGE_TILING_LINEAR) {
+   if (tiling == VK_IMAGE_TILING_LINEAR ||
+       vk_format_get_ycbcr_info(info->format)) {
       pImageFormatProperties->maxMipLevels = 1;
    } else {
       const uint32_t max_size = MAX3(pImageFormatProperties->maxExtent.width,

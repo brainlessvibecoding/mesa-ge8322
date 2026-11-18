@@ -109,6 +109,11 @@ struct pvr_device_static_clear_state {
 
    /* Only valid if PVR_HAS_FEATURE(dev_info, gs_rta_support). */
    struct pvr_suballoc_bo *usc_multi_layer_vertex_shader_bo;
+   /* Without gs_rta_support: the clear of the layers of a render of one view
+    * per layer.
+    */
+   struct pvr_suballoc_bo *usc_layered_vertex_shader_bo;
+   uint32_t usc_layered_vertex_shader_temps;
 
    struct pvr_static_clear_ppp_base ppp_base;
    /* Indexable using VkImageAspectFlags. */
@@ -160,6 +165,11 @@ void pvr_pds_clear_rta_vertex_shader_program_init_base(
    struct pvr_pds_vertex_shader_program *program,
    const struct pvr_suballoc_bo *usc_shader_bo);
 
+void pvr_pds_clear_layered_vertex_shader_program_init_base(
+   struct pvr_pds_vertex_shader_program *program,
+   const struct pvr_suballoc_bo *usc_shader_bo,
+   uint32_t usc_temps);
+
 /* Each code and data upload function clears the other's fields in the
  * pds_upload_out. So when uploading the code, the data fields will be 0.
  */
@@ -193,8 +203,10 @@ pvr_clear_vdm_state_get_size_in_dw(const struct pvr_device_info *const dev_info,
       pvr_cmd_length(VDMCTRL_VDM_STATE5) + pvr_cmd_length(VDMCTRL_INDEX_LIST0) +
       pvr_cmd_length(VDMCTRL_INDEX_LIST2);
 
-   const bool needs_instance_count =
-      PVR_HAS_FEATURE(dev_info, gs_rta_support) && layer_count > 1;
+   /* An instance per layer, for render target arrays or the views of a
+    * layered render.
+    */
+   const bool needs_instance_count = layer_count > 1;
 
    if (needs_instance_count)
       size_in_dw += pvr_cmd_length(VDMCTRL_INDEX_LIST3);
@@ -208,6 +220,7 @@ void pvr_pack_clear_vdm_state(const struct pvr_device_info *const dev_info,
                               uint32_t index_count,
                               uint32_t vs_output_size_in_bytes,
                               uint32_t layer_count,
+                              uint32_t vertex_input_dwords,
                               uint32_t *const state_buffer);
 
 VkResult pvr_clear_vertices_upload(struct pvr_device *device,

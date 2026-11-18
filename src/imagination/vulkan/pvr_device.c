@@ -59,6 +59,7 @@
 #include "pvr_util.h"
 #include "pvr_winsys.h"
 #include "pvr_wsi.h"
+#include "util/hash_table.h"
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
@@ -156,44 +157,26 @@ err_release_lock:
    return result;
 }
 
-void pvr_rstate_entry_add(struct pvr_device *device,
-                          struct pvr_render_state *rstate)
-{
-   simple_mtx_lock(&device->rs_mtx);
-   list_addtail(&rstate->link, &device->render_states);
-   simple_mtx_unlock(&device->rs_mtx);
-}
-
-void pvr_rstate_entry_remove(struct pvr_device *device,
-                             const struct pvr_render_state *rstate)
-{
-   simple_mtx_lock(&device->rs_mtx);
-   assert(rstate);
-
-   list_for_each_entry_safe (struct pvr_render_state,
-                             entry,
-                             &device->render_states,
-                             link) {
-      if (entry != rstate)
-         continue;
-
-      pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
-      list_del(&entry->link);
-
-      vk_free(&device->vk.alloc, entry);
-   }
-
-   simple_mtx_unlock(&device->rs_mtx);
-}
+static VkResult pvr_device_memory_map(struct pvr_device *device,
+                                      struct pvr_device_memory *mem,
+                                      struct pvr_winsys_heap *heap,
+                                      struct pvr_winsys_vma **const vma_out,
+                                      pvr_dev_addr_t *const dev_addr_out);
+static void pvr_device_memory_unmap(struct pvr_device *device,
+                                    struct pvr_device_memory *mem,
+                                    struct pvr_winsys_heap *heap,
+                                    struct pvr_winsys_vma *vma);
 
 VkResult pvr_AllocateMemory(VkDevice _device,
                             const VkMemoryAllocateInfo *pAllocateInfo,
                             const VkAllocationCallbacks *pAllocator,
                             VkDeviceMemory *pMem)
 {
+   const VkExportMemoryAllocateInfo *export_info = NULL;
    const VkImportMemoryFdInfoKHR *fd_info = NULL;
    VK_FROM_HANDLE(pvr_device, device, _device);
    enum pvr_winsys_bo_type type = PVR_WINSYS_BO_TYPE_GPU;
+   pvr_dev_addr_t capture_addr = PVR_DEV_ADDR_INVALID;
    struct pvr_device_memory *mem;
    VkResult result;
 
@@ -228,6 +211,7 @@ VkResult pvr_AllocateMemory(VkDevice _device,
          fd_info = ext;
          break;
       case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
+         export_info = ext;
          break;
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
          /* We don't have particular optimizations associated with memory
@@ -235,8 +219,13 @@ VkResult pvr_AllocateMemory(VkDevice _device,
           */
          break;
       case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO:
-         /* We're not yet using any of the flags provided. */
+         /* vk_device_memory keeps the flags. */
          break;
+      case VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO: {
+         const VkMemoryOpaqueCaptureAddressAllocateInfo *capture_info = ext;
+         capture_addr = PVR_DEV_ADDR(capture_info->opaqueCaptureAddress);
+         break;
+      }
       default:
          vk_debug_ignored_stype(sType);
          break;
@@ -289,22 +278,49 @@ VkResult pvr_AllocateMemory(VkDevice _device,
        * entire allocation can be mapped.
        */
       const uint64_t alignment = device->heaps.general_heap->page_size;
+      uint32_t flags = PVR_WINSYS_BO_FLAG_CPU_ACCESS;
 
-      /* FIXME: Need to determine the flags based on
-       * device->pdevice->memory.memoryTypes[pAllocateInfo->memoryTypeIndex].propertyFlags.
-       *
-       * The alternative would be to store the flags alongside the memory
-       * types as an array that's indexed by pAllocateInfo->memoryTypeIndex so
-       * that they can be looked up.
+      /* Memory shared with other processes or the display stays
+       * write-combined: whoever maps it there has no way to keep a cached
+       * mapping in step with the GPU.
        */
+      if ((mem_type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
+          type == PVR_WINSYS_BO_TYPE_GPU &&
+          !(export_info && export_info->handleTypes)) {
+         flags |= PVR_WINSYS_BO_FLAG_CPU_CACHED;
+         mem->cpu_cached = true;
+      }
+
       result = device->ws->ops->buffer_create(device->ws,
                                               pAllocateInfo->allocationSize,
                                               alignment,
                                               type,
-                                              PVR_WINSYS_BO_FLAG_CPU_ACCESS,
+                                              flags,
                                               &mem->bo);
       if (result != VK_SUCCESS)
          goto err_vk_device_memory_destroy;
+   }
+
+   simple_mtx_init(&mem->vma_mtx, mtx_plain);
+
+   /* Memory whose address a capture records or a replay gives gets its
+    * mapping now, so that the address is known and a replay's is checked.
+    */
+   mem->capture_addr = capture_addr;
+   mem->capture_replay =
+      capture_addr.addr ||
+      (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT);
+   if (mem->capture_replay) {
+      result = pvr_device_memory_map(device,
+                                     mem,
+                                     device->heaps.general_heap,
+                                     &mem->vma,
+                                     &mem->dev_addr);
+      if (result != VK_SUCCESS) {
+         simple_mtx_destroy(&mem->vma_mtx);
+         device->ws->ops->buffer_destroy(mem->bo);
+         goto err_vk_device_memory_destroy;
+      }
    }
 
    *pMem = pvr_device_memory_to_handle(mem);
@@ -398,10 +414,21 @@ void pvr_FreeMemory(VkDevice _device,
    if (mem->bo->map)
       device->ws->ops->buffer_unmap(mem->bo, false);
 
+   if (mem->vma)
+      pvr_device_memory_unmap(device, mem, device->heaps.general_heap, mem->vma);
+
+   if (mem->fbc_vma)
+      pvr_device_memory_unmap(device, mem, device->heaps.fbc_heap, mem->fbc_vma);
+
+   simple_mtx_destroy(&mem->vma_mtx);
+
    device->ws->ops->buffer_destroy(mem->bo);
 
    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
 }
+
+/* The largest memory whose mapping stays after the application unmaps it. */
+#define PVR_MAX_KEPT_MAP_SIZE (16U * 1024U * 1024U)
 
 VkResult pvr_MapMemory2(VkDevice _device,
                         const VkMemoryMapInfo *pMemoryMapInfo,
@@ -444,7 +471,7 @@ VkResult pvr_MapMemory2(VkDevice _device,
     *
     *    "memory must not be currently host mapped"
     */
-   if (mem->bo->map != NULL) {
+   if (mem->host_mapped) {
       return vk_errorf(device,
                        VK_ERROR_MEMORY_MAP_FAILED,
                        "Memory object already mapped.");
@@ -454,10 +481,22 @@ VkResult pvr_MapMemory2(VkDevice _device,
       vk_debug_ignored_stype(sType);
    }
 
+   /* A mapping kept from an earlier map is somewhere else than placed. */
+   if (addr && mem->bo->map && mem->bo->map != addr) {
+      result = device->ws->ops->buffer_unmap(mem->bo, false);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
    /* Map it all at once */
-   result = device->ws->ops->buffer_map(mem->bo, addr);
-   if (result != VK_SUCCESS)
-      return result;
+   if (!mem->bo->map) {
+      result = device->ws->ops->buffer_map(mem->bo, addr);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   mem->host_mapped = true;
+   mem->map_placed = !!addr;
 
    *ppData = (uint8_t *)mem->bo->map + offset;
 
@@ -470,10 +509,50 @@ VkResult pvr_UnmapMemory2(VkDevice _device,
    VK_FROM_HANDLE(pvr_device, device, _device);
    VK_FROM_HANDLE(pvr_device_memory, mem, pMemoryUnmapInfo->memory);
 
-   if (mem && mem->bo->map) {
-      bool reserve =
-         !!(pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT);
-      return device->ws->ops->buffer_unmap(mem->bo, reserve);
+   if (!mem || !mem->host_mapped)
+      return VK_SUCCESS;
+
+   const bool reserve =
+      !!(pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT);
+
+   mem->host_mapped = false;
+
+   /* Keep the mapping for the next map, as applications that map memory for
+    * each transfer, Zink among them, would otherwise map it anew every time
+    * and take a fault for each page they touch. An address the application
+    * placed is its own again, and large memory is unmapped not to hold much
+    * of the address space of 32-bit processes.
+    */
+   if (!reserve && !mem->map_placed &&
+       mem->bo->size <= PVR_MAX_KEPT_MAP_SIZE) {
+      return VK_SUCCESS;
+   }
+
+   mem->map_placed = false;
+
+   return device->ws->ops->buffer_unmap(mem->bo, reserve);
+}
+
+static VkResult pvr_sync_memory_ranges(struct pvr_device *device,
+                                       uint32_t count,
+                                       const VkMappedMemoryRange *ranges,
+                                       bool invalidate)
+{
+   for (uint32_t i = 0; i < count; i++) {
+      VK_FROM_HANDLE(pvr_device_memory, mem, ranges[i].memory);
+
+      if (!mem->cpu_cached)
+         continue;
+
+      const uint64_t size = ranges[i].size == VK_WHOLE_SIZE
+                               ? mem->bo->size - ranges[i].offset
+                               : ranges[i].size;
+      VkResult result = device->ws->ops->buffer_sync(mem->bo,
+                                                     ranges[i].offset,
+                                                     size,
+                                                     invalidate);
+      if (result != VK_SUCCESS)
+         return result;
    }
 
    return VK_SUCCESS;
@@ -483,7 +562,12 @@ VkResult pvr_FlushMappedMemoryRanges(VkDevice _device,
                                      uint32_t memoryRangeCount,
                                      const VkMappedMemoryRange *pMemoryRanges)
 {
-   return VK_SUCCESS;
+   VK_FROM_HANDLE(pvr_device, device, _device);
+
+   return pvr_sync_memory_ranges(device,
+                                 memoryRangeCount,
+                                 pMemoryRanges,
+                                 false);
 }
 
 VkResult
@@ -491,7 +575,12 @@ pvr_InvalidateMappedMemoryRanges(VkDevice _device,
                                  uint32_t memoryRangeCount,
                                  const VkMappedMemoryRange *pMemoryRanges)
 {
-   return VK_SUCCESS;
+   VK_FROM_HANDLE(pvr_device, device, _device);
+
+   return pvr_sync_memory_ranges(device,
+                                 memoryRangeCount,
+                                 pMemoryRanges,
+                                 true);
 }
 
 void pvr_GetImageSparseMemoryRequirements2(
@@ -510,7 +599,166 @@ void pvr_GetDeviceMemoryCommitment(VkDevice device,
    *pCommittedMemoryInBytes = 0;
 }
 
+/* The mapping that the memories importing a buffer share, in the general
+ * heap and in the window for compressed images, and how many memories use
+ * each.
+ */
+struct pvr_imported_map {
+   struct pvr_winsys_vma *vma[2];
+   pvr_dev_addr_t dev_addr[2];
+   uint32_t users[2];
+};
+
+/* Imported buffers are the winsys's own for as long as one memory imports
+ * them, so their memories share a mapping of them (the winsys gives the same
+ * buffer for the same GEM handle); buffer device address capture places
+ * the mapping of each memory itself.
+ */
+static inline bool
+pvr_device_memory_map_is_shared(struct pvr_device_memory *mem)
+{
+   return mem->vk.import_handle_type && !mem->capture_replay;
+}
+
+static VkResult pvr_device_memory_map_new(struct pvr_device *device,
+                                          struct pvr_device_memory *mem,
+                                          struct pvr_winsys_heap *heap,
+                                          struct pvr_winsys_vma **const vma_out,
+                                          pvr_dev_addr_t *const dev_addr_out);
+
+/* Maps the whole memory into a heap. */
+static VkResult pvr_device_memory_map(struct pvr_device *device,
+                                      struct pvr_device_memory *mem,
+                                      struct pvr_winsys_heap *heap,
+                                      struct pvr_winsys_vma **const vma_out,
+                                      pvr_dev_addr_t *const dev_addr_out)
+{
+   const unsigned h = heap == device->heaps.fbc_heap;
+   struct pvr_imported_map *map;
+   VkResult result;
+
+   if (!pvr_device_memory_map_is_shared(mem))
+      return pvr_device_memory_map_new(device, mem, heap, vma_out, dev_addr_out);
+
+   simple_mtx_lock(&device->imported_maps_mtx);
+
+   if (!device->imported_maps)
+      device->imported_maps = _mesa_pointer_hash_table_create(NULL);
+
+   struct hash_entry *entry =
+      device->imported_maps
+         ? _mesa_hash_table_search(device->imported_maps, mem->bo)
+         : NULL;
+   map = entry ? entry->data : NULL;
+
+   if (map && map->vma[h]) {
+      map->users[h]++;
+      *vma_out = map->vma[h];
+      *dev_addr_out = map->dev_addr[h];
+      simple_mtx_unlock(&device->imported_maps_mtx);
+      return VK_SUCCESS;
+   }
+
+   if (!device->imported_maps || (!map && !(map = calloc(1, sizeof(*map))))) {
+      simple_mtx_unlock(&device->imported_maps_mtx);
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   result = pvr_device_memory_map_new(device, mem, heap, vma_out, dev_addr_out);
+   if (result == VK_SUCCESS) {
+      map->vma[h] = *vma_out;
+      map->dev_addr[h] = *dev_addr_out;
+      map->users[h] = 1;
+
+      if (!entry)
+         _mesa_hash_table_insert(device->imported_maps, mem->bo, map);
+   } else if (!entry) {
+      free(map);
+   }
+
+   simple_mtx_unlock(&device->imported_maps_mtx);
+
+   return result;
+}
+
+/* Unmaps the memory from a heap, or leaves the mapping to the other memories
+ * that import its buffer.
+ */
+static void pvr_device_memory_unmap(struct pvr_device *device,
+                                    struct pvr_device_memory *mem,
+                                    struct pvr_winsys_heap *heap,
+                                    struct pvr_winsys_vma *vma)
+{
+   const unsigned h = heap == device->heaps.fbc_heap;
+
+   if (pvr_device_memory_map_is_shared(mem)) {
+      simple_mtx_lock(&device->imported_maps_mtx);
+
+      struct hash_entry *entry =
+         _mesa_hash_table_search(device->imported_maps, mem->bo);
+      struct pvr_imported_map *map = entry->data;
+
+      assert(map->vma[h] == vma && map->users[h]);
+      if (--map->users[h]) {
+         simple_mtx_unlock(&device->imported_maps_mtx);
+         return;
+      }
+
+      map->vma[h] = NULL;
+      if (!map->vma[!h]) {
+         _mesa_hash_table_remove(device->imported_maps, entry);
+         free(map);
+      }
+
+      simple_mtx_unlock(&device->imported_maps_mtx);
+   }
+
+   device->ws->ops->vma_unmap(vma);
+   device->ws->ops->heap_free(vma);
+}
+
+static VkResult pvr_device_memory_map_new(struct pvr_device *device,
+                                          struct pvr_device_memory *mem,
+                                          struct pvr_winsys_heap *heap,
+                                          struct pvr_winsys_vma **const vma_out,
+                                          pvr_dev_addr_t *const dev_addr_out)
+{
+   struct pvr_winsys_vma *vma;
+   VkResult result;
+
+   if (mem->capture_replay && heap == device->heaps.general_heap) {
+      result = device->ws->ops->heap_alloc_placed(heap,
+                                                  mem->capture_addr,
+                                                  true,
+                                                  mem->bo->size,
+                                                  heap->page_size,
+                                                  &vma);
+   } else {
+      result = device->ws->ops->heap_alloc(heap,
+                                           mem->bo->size,
+                                           heap->page_size,
+                                           &vma);
+   }
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = device->ws->ops->vma_map(vma,
+                                     mem->bo,
+                                     0,
+                                     mem->bo->size,
+                                     dev_addr_out);
+   if (result != VK_SUCCESS) {
+      device->ws->ops->heap_free(vma);
+      return result;
+   }
+
+   *vma_out = vma;
+
+   return VK_SUCCESS;
+}
+
 VkResult pvr_bind_memory(struct pvr_device *device,
+                         struct pvr_winsys_heap *heap,
                          struct pvr_device_memory *mem,
                          VkDeviceSize offset,
                          VkDeviceSize size,
@@ -518,8 +766,7 @@ VkResult pvr_bind_memory(struct pvr_device *device,
                          struct pvr_winsys_vma **const vma_out,
                          pvr_dev_addr_t *const dev_addr_out)
 {
-   VkDeviceSize virt_size =
-      size + (offset & (device->heaps.general_heap->page_size - 1));
+   VkDeviceSize virt_size = size + (offset & (heap->page_size - 1));
    struct pvr_winsys_vma *vma;
    pvr_dev_addr_t dev_addr;
    VkResult result;
@@ -537,10 +784,51 @@ VkResult pvr_bind_memory(struct pvr_device *device,
    assert(offset % alignment == 0);
    assert(offset < mem->bo->size);
 
-   result = device->ws->ops->heap_alloc(device->heaps.general_heap,
-                                        virt_size,
-                                        alignment,
-                                        &vma);
+   /* Buffers and images take their addresses in the memory's own mapping,
+    * made once, as mapping and unmapping each of them costs the kernel a
+    * flush of the GPU's MMU caches: Zink binds a buffer of its own for every
+    * transfer. Compressed images do the same in their window, which holds
+    * 4 GiB: Zink makes one for every frame on some paths of video.
+    */
+   if (heap == device->heaps.general_heap) {
+      simple_mtx_lock(&mem->vma_mtx);
+      result = mem->vma ? VK_SUCCESS
+                        : pvr_device_memory_map(device,
+                                                mem,
+                                                heap,
+                                                &mem->vma,
+                                                &mem->dev_addr);
+      simple_mtx_unlock(&mem->vma_mtx);
+
+      if (result != VK_SUCCESS)
+         return result;
+
+      *dev_addr_out = PVR_DEV_ADDR_OFFSET(mem->dev_addr, offset);
+      *vma_out = NULL;
+
+      return VK_SUCCESS;
+   }
+
+   if (heap == device->heaps.fbc_heap) {
+      simple_mtx_lock(&mem->vma_mtx);
+      result = mem->fbc_vma ? VK_SUCCESS
+                            : pvr_device_memory_map(device,
+                                                    mem,
+                                                    heap,
+                                                    &mem->fbc_vma,
+                                                    &mem->fbc_dev_addr);
+      simple_mtx_unlock(&mem->vma_mtx);
+
+      if (result != VK_SUCCESS)
+         return result;
+
+      *dev_addr_out = PVR_DEV_ADDR_OFFSET(mem->fbc_dev_addr, offset);
+      *vma_out = NULL;
+
+      return VK_SUCCESS;
+   }
+
+   result = device->ws->ops->heap_alloc(heap, virt_size, alignment, &vma);
    if (result != VK_SUCCESS)
       goto err_out;
 
@@ -562,6 +850,10 @@ err_out:
 
 void pvr_unbind_memory(struct pvr_device *device, struct pvr_winsys_vma *vma)
 {
+   /* Resources in the memory's own mapping leave it to the memory. */
+   if (!vma)
+      return;
+
    device->ws->ops->vma_unmap(vma);
    device->ws->ops->heap_free(vma);
 }
@@ -571,30 +863,33 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
                                const VkBindBufferMemoryInfo *pBindInfos)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
-   uint32_t i;
+   VkResult first_result = VK_SUCCESS;
 
-   for (i = 0; i < bindInfoCount; i++) {
+   for (uint32_t i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(pvr_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
+      const VkBindMemoryStatus *bind_status =
+         vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
 
       VkResult result = pvr_bind_memory(device,
+                                        device->heaps.general_heap,
                                         mem,
                                         pBindInfos[i].memoryOffset,
                                         buffer->vk.size,
                                         buffer->alignment,
                                         &buffer->vma,
                                         &buffer->dev_addr);
-      if (result != VK_SUCCESS) {
-         while (i--) {
-            VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
-            pvr_unbind_memory(device, buffer->vma);
-         }
+      if (result == VK_SUCCESS)
+         buffer->vk.device_address = buffer->dev_addr.addr;
 
-         return result;
-      }
+      if (bind_status)
+         *bind_status->pResult = result;
+
+      if (first_result == VK_SUCCESS)
+         first_result = result;
    }
 
-   return VK_SUCCESS;
+   return first_result;
 }
 
 /* Event functions. */
@@ -613,7 +908,19 @@ VkResult pvr_CreateEvent(VkDevice _device,
    if (!event)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   event->sync = NULL;
+   /* The queue signals this syncobj when it sets or resets the event, so
+    * that vkGetEventStatus() never sees it replaced.
+    */
+   VkResult result = vk_sync_create(&device->vk,
+                                    &device->pdevice->ws->syncobj_type,
+                                    0U,
+                                    0UL,
+                                    &event->sync);
+   if (result != VK_SUCCESS) {
+      vk_object_free(&device->vk, pAllocator, event);
+      return result;
+   }
+
    event->state = PVR_EVENT_STATE_RESET_BY_HOST;
 
    *pEvent = pvr_event_to_handle(event);
@@ -631,8 +938,7 @@ void pvr_DestroyEvent(VkDevice _device,
    if (!event)
       return;
 
-   if (event->sync)
-      vk_sync_destroy(&device->vk, event->sync);
+   vk_sync_destroy(&device->vk, event->sync);
 
    vk_object_free(&device->vk, pAllocator, event);
 }
@@ -645,18 +951,12 @@ VkResult pvr_GetEventStatus(VkDevice _device, VkEvent _event)
 
    switch (event->state) {
    case PVR_EVENT_STATE_SET_BY_DEVICE:
-      if (!event->sync)
-         return VK_EVENT_RESET;
-
       result =
          vk_sync_wait(&device->vk, event->sync, 0U, VK_SYNC_WAIT_COMPLETE, 0);
       result = (result == VK_SUCCESS) ? VK_EVENT_SET : VK_EVENT_RESET;
       break;
 
    case PVR_EVENT_STATE_RESET_BY_DEVICE:
-      if (!event->sync)
-         return VK_EVENT_RESET;
-
       result =
          vk_sync_wait(&device->vk, event->sync, 0U, VK_SYNC_WAIT_COMPLETE, 0);
       result = (result == VK_SUCCESS) ? VK_EVENT_RESET : VK_EVENT_SET;
@@ -679,15 +979,12 @@ VkResult pvr_GetEventStatus(VkDevice _device, VkEvent _event)
 
 VkResult pvr_SetEvent(VkDevice _device, VkEvent _event)
 {
+   VK_FROM_HANDLE(pvr_device, device, _device);
    VK_FROM_HANDLE(pvr_event, event, _event);
 
-   if (event->sync) {
-      VK_FROM_HANDLE(pvr_device, device, _device);
-
-      const VkResult result = vk_sync_signal(&device->vk, event->sync, 0);
-      if (result != VK_SUCCESS)
-         return result;
-   }
+   const VkResult result = vk_sync_signal(&device->vk, event->sync, 0);
+   if (result != VK_SUCCESS)
+      return result;
 
    event->state = PVR_EVENT_STATE_SET_BY_HOST;
 
@@ -696,15 +993,12 @@ VkResult pvr_SetEvent(VkDevice _device, VkEvent _event)
 
 VkResult pvr_ResetEvent(VkDevice _device, VkEvent _event)
 {
+   VK_FROM_HANDLE(pvr_device, device, _device);
    VK_FROM_HANDLE(pvr_event, event, _event);
 
-   if (event->sync) {
-      VK_FROM_HANDLE(pvr_device, device, _device);
-
-      const VkResult result = vk_sync_reset(&device->vk, event->sync);
-      if (result != VK_SUCCESS)
-         return result;
-   }
+   const VkResult result = vk_sync_reset(&device->vk, event->sync);
+   if (result != VK_SUCCESS)
+      return result;
 
    event->state = PVR_EVENT_STATE_RESET_BY_HOST;
 
@@ -713,13 +1007,22 @@ VkResult pvr_ResetEvent(VkDevice _device, VkEvent _event)
 
 /* Buffer functions. */
 
+/* A buffer takes its address in the one mapping of its memory
+ * (pvr_bind_memory()); a cache line keeps the buffers and images of a memory
+ * off each other's lines.
+ */
+static uint32_t pvr_buffer_alignment(const struct pvr_device *device)
+{
+   return pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+}
+
 VkResult pvr_CreateBuffer(VkDevice _device,
                           const VkBufferCreateInfo *pCreateInfo,
                           const VkAllocationCallbacks *pAllocator,
                           VkBuffer *pBuffer)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
-   const uint32_t alignment = device->pdevice->ws->page_size;
+   const uint32_t alignment = pvr_buffer_alignment(device);
    struct pvr_buffer *buffer;
 
    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
@@ -754,16 +1057,31 @@ uint64_t
 pvr_GetBufferOpaqueCaptureAddress(UNUSED VkDevice device,
                                   UNUSED const VkBufferDeviceAddressInfo *pInfo)
 {
-   pvr_finishme("Missing support for bufferDeviceAddressCaptureReplay");
+   /* A buffer's address is that of its memory plus the offset it is bound
+    * at, so the memory's capture address is all a replay needs.
+    */
    return 0;
 }
 
 uint64_t pvr_GetDeviceMemoryOpaqueCaptureAddress(
-   UNUSED VkDevice device,
-   UNUSED const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
+   VkDevice _device,
+   const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
 {
-   pvr_finishme("Missing support for bufferDeviceAddressCaptureReplay");
-   return 0;
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   VK_FROM_HANDLE(pvr_device_memory, mem, pInfo->memory);
+   VkResult result = VK_SUCCESS;
+
+   simple_mtx_lock(&mem->vma_mtx);
+   if (!mem->vma) {
+      result = pvr_device_memory_map(device,
+                                     mem,
+                                     device->heaps.general_heap,
+                                     &mem->vma,
+                                     &mem->dev_addr);
+   }
+   simple_mtx_unlock(&mem->vma_mtx);
+
+   return result == VK_SUCCESS ? mem->dev_addr.addr : 0;
 }
 
 void pvr_DestroyBuffer(VkDevice _device,
@@ -939,13 +1257,142 @@ VkResult pvr_gpu_upload_pds(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
-void pvr_render_targets_fini(struct pvr_render_target *render_targets,
-                             uint32_t render_targets_count)
+/* The number of unused render target sets the device keeps, for framebuffers
+ * made again at the sizes of destroyed ones.
+ */
+#define PVR_MAX_UNUSED_RENDER_TARGET_SETS 8U
+
+static uint32_t pvr_render_target_set_key_hash(const void *key)
 {
+   return _mesa_hash_data(key, sizeof(struct pvr_render_target_set_key));
+}
+
+static bool pvr_render_target_set_key_equal(const void *a, const void *b)
+{
+   return !memcmp(a, b, sizeof(struct pvr_render_target_set_key));
+}
+
+static void pvr_render_target_set_destroy(struct pvr_device *device,
+                                          struct pvr_render_target_set *set)
+{
+   const uint32_t render_targets_count =
+      PVR_RENDER_TARGETS_PER_FRAMEBUFFER(&device->pdevice->dev_info);
+
    for (uint32_t i = 0; i < render_targets_count; i++) {
-      pvr_render_targets_datasets_destroy(&render_targets[i]);
-      pthread_mutex_destroy(&render_targets[i].mutex);
+      pvr_render_targets_datasets_destroy(&set->targets[i]);
+      pthread_mutex_destroy(&set->targets[i].mutex);
    }
+
+   vk_free(&device->vk.alloc, set);
+}
+
+/* Finds the render target set of the size on the device, or sets one up, and
+ * takes a reference to it.
+ */
+VkResult pvr_render_target_set_get(struct pvr_device *device,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   uint32_t layers,
+                                   struct pvr_render_target_set **const set_out)
+{
+   const uint32_t render_targets_count =
+      PVR_RENDER_TARGETS_PER_FRAMEBUFFER(&device->pdevice->dev_info);
+   const struct pvr_render_target_set_key key = {
+      .width = width,
+      .height = height,
+      .layers = layers,
+   };
+   struct pvr_render_target_set *set;
+   struct hash_entry *entry;
+   uint32_t i;
+
+   simple_mtx_lock(&device->render_target_sets.mtx);
+
+   entry = _mesa_hash_table_search(device->render_target_sets.sets, &key);
+   if (entry) {
+      set = entry->data;
+
+      if (set->ref_count++ == 0) {
+         list_del(&set->link);
+         device->render_target_sets.unused_count--;
+      }
+
+      simple_mtx_unlock(&device->render_target_sets.mtx);
+
+      *set_out = set;
+
+      return VK_SUCCESS;
+   }
+
+   set = vk_zalloc(&device->vk.alloc,
+                   sizeof(*set) + sizeof(set->targets[0]) * render_targets_count,
+                   8,
+                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!set)
+      goto err_unlock;
+
+   set->key = key;
+   set->ref_count = 1;
+
+   for (i = 0; i < render_targets_count; i++) {
+      if (pthread_mutex_init(&set->targets[i].mutex, NULL))
+         goto err_mutex_destroy;
+   }
+
+   if (!_mesa_hash_table_insert(device->render_target_sets.sets,
+                                &set->key,
+                                set)) {
+      goto err_mutex_destroy;
+   }
+
+   simple_mtx_unlock(&device->render_target_sets.mtx);
+
+   *set_out = set;
+
+   return VK_SUCCESS;
+
+err_mutex_destroy:
+   while (i--)
+      pthread_mutex_destroy(&set->targets[i].mutex);
+
+   vk_free(&device->vk.alloc, set);
+
+err_unlock:
+   simple_mtx_unlock(&device->render_target_sets.mtx);
+
+   return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+
+/* Drops a render state's reference to its render target set. No job of the
+ * render state is pending any more; jobs of other render states may still be,
+ * and they hold the set.
+ */
+void pvr_render_target_set_release(struct pvr_device *device,
+                                   struct pvr_render_target_set *set)
+{
+   simple_mtx_lock(&device->render_target_sets.mtx);
+
+   assert(set->ref_count > 0);
+   if (--set->ref_count == 0) {
+      list_addtail(&set->link, &device->render_target_sets.unused);
+
+      if (++device->render_target_sets.unused_count >
+          PVR_MAX_UNUSED_RENDER_TARGET_SETS) {
+         struct pvr_render_target_set *oldest =
+            list_first_entry(&device->render_target_sets.unused,
+                             struct pvr_render_target_set,
+                             link);
+
+         list_del(&oldest->link);
+         device->render_target_sets.unused_count--;
+
+         _mesa_hash_table_remove_key(device->render_target_sets.sets,
+                                     &oldest->key);
+         pvr_render_target_set_destroy(device, oldest);
+      }
+   }
+
+   simple_mtx_unlock(&device->render_target_sets.mtx);
 }
 
 void pvr_render_state_cleanup(struct pvr_device *device,
@@ -963,10 +1410,154 @@ void pvr_render_state_cleanup(struct pvr_device *device,
    }
 
    pvr_spm_scratch_buffer_release(device, rstate->scratch_buffer);
-   pvr_render_targets_fini(rstate->render_targets,
-                           rstate->render_targets_count);
+   pvr_render_target_set_release(device, rstate->render_target_set);
    pvr_bo_suballoc_free(rstate->ppp_state_bo);
-   vk_free2(&device->vk.alloc, pAllocator, rstate->render_targets);
+   vk_free2(&device->vk.alloc, pAllocator, rstate->spm_eot_state_per_render);
+}
+
+/* How many render states the device keeps while no framebuffer or command
+ * buffer uses them, and how large their scratch buffers for partial renders,
+ * the most of their memory, may be in all: the states of the largest renders
+ * are not kept.
+ */
+#define PVR_MAX_UNUSED_RENDER_STATES 16U
+#define PVR_MAX_UNUSED_RENDER_STATES_SCRATCH_SIZE (32ULL * 1024ULL * 1024ULL)
+
+static uint32_t pvr_render_state_key_hash(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct pvr_render_state_key));
+}
+
+static bool pvr_render_state_key_equal(const void *a, const void *b)
+{
+   return !memcmp(a, b, sizeof(struct pvr_render_state_key));
+}
+
+VkResult pvr_render_state_cache_init(struct pvr_device *device)
+{
+   device->render_states.states =
+      _mesa_hash_table_create(NULL,
+                              pvr_render_state_key_hash,
+                              pvr_render_state_key_equal);
+   if (!device->render_states.states)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   device->render_target_sets.sets =
+      _mesa_hash_table_create(NULL,
+                              pvr_render_target_set_key_hash,
+                              pvr_render_target_set_key_equal);
+   if (!device->render_target_sets.sets) {
+      _mesa_hash_table_destroy(device->render_states.states, NULL);
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   simple_mtx_init(&device->render_states.mtx, mtx_plain);
+   list_inithead(&device->render_states.unused);
+   device->render_states.unused_count = 0;
+   device->render_states.unused_scratch_size = 0;
+
+   simple_mtx_init(&device->render_target_sets.mtx, mtx_plain);
+   list_inithead(&device->render_target_sets.unused);
+   device->render_target_sets.unused_count = 0;
+
+   return VK_SUCCESS;
+}
+
+static void pvr_render_state_destroy(struct pvr_device *device,
+                                     struct pvr_render_state *rstate)
+{
+   pvr_render_state_cleanup(device, NULL, rstate);
+   vk_free(&device->vk.alloc, rstate);
+}
+
+void pvr_render_state_cache_finish(struct pvr_device *device)
+{
+   hash_table_foreach (device->render_states.states, entry)
+      pvr_render_state_destroy(device, entry->data);
+
+   _mesa_hash_table_destroy(device->render_states.states, NULL);
+   simple_mtx_destroy(&device->render_states.mtx);
+
+   /* The render states released their sets; those of framebuffers the
+    * application did not destroy go with the device too.
+    */
+   hash_table_foreach (device->render_target_sets.sets, entry)
+      pvr_render_target_set_destroy(device, entry->data);
+
+   _mesa_hash_table_destroy(device->render_target_sets.sets, NULL);
+   simple_mtx_destroy(&device->render_target_sets.mtx);
+}
+
+/* Drops the reference of a framebuffer that is destroyed, or of a command
+ * buffer that is no longer pending: no job that used the state through it is
+ * pending.
+ */
+void pvr_render_state_release(struct pvr_device *device,
+                              struct pvr_render_state *rstate)
+{
+   simple_mtx_lock(&device->render_states.mtx);
+
+   assert(rstate->ref_count > 0);
+   if (--rstate->ref_count == 0 && rstate->uncached) {
+      pvr_render_state_destroy(device, rstate);
+   } else if (rstate->ref_count == 0) {
+      list_addtail(&rstate->link, &device->render_states.unused);
+      device->render_states.unused_count++;
+      device->render_states.unused_scratch_size += rstate->scratch_buffer_size;
+
+      while (device->render_states.unused_count >
+                PVR_MAX_UNUSED_RENDER_STATES ||
+             device->render_states.unused_scratch_size >
+                PVR_MAX_UNUSED_RENDER_STATES_SCRATCH_SIZE) {
+         struct pvr_render_state *oldest =
+            list_first_entry(&device->render_states.unused,
+                             struct pvr_render_state,
+                             link);
+
+         list_del(&oldest->link);
+         device->render_states.unused_count--;
+         device->render_states.unused_scratch_size -=
+            oldest->scratch_buffer_size;
+
+         _mesa_hash_table_remove_key(device->render_states.states,
+                                     &oldest->key);
+         pvr_render_state_destroy(device, oldest);
+      }
+   }
+
+   simple_mtx_unlock(&device->render_states.mtx);
+}
+
+/* Takes the render states of the framebuffers of a render pass that is
+ * destroyed out of the cache, as no framebuffer can be made with the pass
+ * any more: those that framebuffers still hold go with the last of them.
+ */
+void pvr_render_state_cache_remove_pass(struct pvr_device *device,
+                                        uint64_t render_pass_id)
+{
+   simple_mtx_lock(&device->render_states.mtx);
+
+   hash_table_foreach (device->render_states.states, entry) {
+      struct pvr_render_state *rstate = entry->data;
+
+      if (rstate->key.render_pass_id != render_pass_id)
+         continue;
+
+      _mesa_hash_table_remove(device->render_states.states, entry);
+
+      if (rstate->ref_count > 0) {
+         rstate->uncached = true;
+         continue;
+      }
+
+      list_del(&rstate->link);
+      device->render_states.unused_count--;
+      device->render_states.unused_scratch_size -= rstate->scratch_buffer_size;
+
+      pvr_render_state_destroy(device, rstate);
+   }
+
+   simple_mtx_unlock(&device->render_states.mtx);
 }
 
 void pvr_GetBufferMemoryRequirements2(
@@ -992,17 +1583,10 @@ void pvr_GetBufferMemoryRequirements2(
 
    pMemoryRequirements->memoryRequirements.alignment = buffer->alignment;
 
-   size = buffer->vk.size;
-
-   if (size % device->ws->page_size == 0 ||
-       size % device->ws->page_size >
-          device->ws->page_size - PVR_BUFFER_MEMORY_PADDING_SIZE) {
-      /* TODO: We can save memory by having one extra virtual page mapped
-       * in and having the first and last virtual page mapped to the first
-       * physical address.
-       */
-      size += PVR_BUFFER_MEMORY_PADDING_SIZE;
-   }
+   /* Reads may go past the end of the buffer by the padding, which has to be
+    * in the memory: the buffer may be bound at its end.
+    */
+   size = buffer->vk.size + PVR_BUFFER_MEMORY_PADDING_SIZE;
 
    /* Use align64 to prevent overflow for large buffers (> 4GB). */
    pMemoryRequirements->memoryRequirements.size =
@@ -1035,7 +1619,7 @@ void pvr_GetDeviceBufferMemoryRequirements(
 
    /* Initialize a minimal buffer structure */
    vk_buffer_init(&device->vk, &buffer.vk, pInfo->pCreateInfo);
-   buffer.alignment = device->pdevice->ws->page_size;
+   buffer.alignment = pvr_buffer_alignment(device);
 
    VkBufferMemoryRequirementsInfo2 buffer_info = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
@@ -1057,10 +1641,16 @@ void pvr_GetDeviceImageMemoryRequirements(
    struct pvr_image image = { 0 };
 
    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
-   pvr_image_init(device, pInfo->pCreateInfo, &image);
+   UNUSED VkResult result = pvr_image_init(device, pInfo->pCreateInfo, &image);
+   assert(result == VK_SUCCESS);
 
+   VkImagePlaneMemoryRequirementsInfo plane_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO,
+      .planeAspect = pInfo->planeAspect,
+   };
    VkImageMemoryRequirementsInfo2 image_info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+      .pNext = image.disjoint ? &plane_info : NULL,
       .image = pvr_image_to_handle(&image),
    };
 
@@ -1110,9 +1700,20 @@ void pvr_GetImageMemoryRequirements2(VkDevice _device,
     * driver setting RGX_CR_TPU_TAG_CEM_4K_FACE_PACKING_EN when setting up
     * render and compute jobs.
     */
-   pMemoryRequirements->memoryRequirements.alignment = image->alignment;
+   VkDeviceSize size = image->total_size;
+
+   /* Each plane of a disjoint image is bound on its own. */
+   if (image->disjoint) {
+      const VkImagePlaneMemoryRequirementsInfo *plane_info =
+         vk_find_struct_const(pInfo->pNext,
+                              IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO);
+
+      size = pvr_plane_from_aspect(image, plane_info->planeAspect)->size;
+   }
+
+   pMemoryRequirements->memoryRequirements.alignment = image->bind_alignment;
    pMemoryRequirements->memoryRequirements.size =
-      align64(image->total_size, image->alignment);
+      align64(size, image->bind_alignment);
    pMemoryRequirements->memoryRequirements.memoryTypeBits = memory_types;
 
    vk_foreach_struct (sType, ext, pMemoryRequirements->pNext) {

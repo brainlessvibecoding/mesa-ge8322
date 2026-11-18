@@ -39,6 +39,7 @@
 #include "pvr_rogue_fw.h"
 #include "pvr_types.h"
 #include "util/macros.h"
+#include "util/u_atomic.h"
 #include "util/vma.h"
 #include "vk_sync.h"
 #include "vk_sync_timeline.h"
@@ -56,6 +57,11 @@ struct pvr_winsys_heaps {
    struct pvr_winsys_heap *transfer_frag_heap;
    struct pvr_winsys_heap *usc_heap;
    struct pvr_winsys_heap *vis_test_heap;
+   /* Addresses for compressed images that no other process uses (the kernel's
+    * window, NULL if it gives none): the decompression caches tell images
+    * apart by address alone.
+    */
+   struct pvr_winsys_heap *fbc_heap;
 };
 
 struct pvr_winsys_static_data_offsets {
@@ -114,6 +120,13 @@ enum pvr_winsys_bo_type {
  * accessible to the Parameter Manager unit and firmware processor.
  */
 #define PVR_WINSYS_BO_FLAG_PM_FW_PROTECT BITFIELD_BIT(2U)
+/**
+ * \brief Flag passed to #pvr_winsys_ops.buffer_create to indicate that the
+ * buffer should be mapped cached on the CPU, for buffers the CPU reads. Where
+ * the GPU does not snoop the CPU caches, #pvr_winsys_ops.buffer_sync keeps
+ * them in step. Only valid where #pvr_winsys.features.supports_cpu_cached.
+ */
+#define PVR_WINSYS_BO_FLAG_CPU_CACHED BITFIELD_BIT(3U)
 
 struct pvr_winsys_bo {
    struct pvr_winsys *ws;
@@ -279,6 +292,7 @@ struct pvr_winsys_transfer_cmd {
 
    struct pvr_winsys_transfer_cmd_flags {
       bool use_single_core : 1;
+      bool fbdc_invalidate : 1;
    } flags;
 };
 
@@ -307,7 +321,23 @@ struct pvr_winsys_compute_submit_info {
    struct pvr_winsys_compute_submit_flags {
       bool prevent_all_overlap : 1;
       bool use_single_core : 1;
+      /* The job writes a timestamp, not running fw_stream. */
+      bool timestamp : 1;
+      /* The kernel reads through the TPU. Only with
+       * #pvr_winsys.features.supports_texture_reads.
+       */
+      bool texture_reads : 1;
    } flags;
+
+   /* Where a timestamp job writes the 64-bit timestamp, in nanoseconds of
+    * CLOCK_MONOTONIC, and then the 32-bit value 1 marking it written. The
+    * buffer is GPU uncached. Only with #pvr_winsys.features.supports_timestamps.
+    */
+   struct {
+      struct pvr_winsys_bo *bo;
+      uint64_t offset;
+      uint64_t available_offset;
+   } timestamp;
 };
 
 struct pvr_winsys_render_submit_info {
@@ -329,6 +359,10 @@ struct pvr_winsys_render_submit_info {
          bool is_first_geometry : 1;
          bool is_last_geometry : 1;
          bool use_single_core : 1;
+         /* The vertex shaders read through the TPU. Only with
+          * #pvr_winsys.features.supports_texture_reads.
+          */
+         bool texture_reads : 1;
       } flags;
 
       struct vk_sync *wait;
@@ -349,6 +383,7 @@ struct pvr_winsys_render_submit_info {
          bool get_vis_results : 1;
          bool has_spm_scratch_buffer : 1;
          bool disable_pixel_merging : 1;
+         bool fbdc_invalidate : 1;
       } flags;
 
       struct vk_sync *wait;
@@ -378,11 +413,28 @@ struct pvr_winsys_ops {
 
    VkResult (*buffer_map)(struct pvr_winsys_bo *bo, void *addr);
    VkResult (*buffer_unmap)(struct pvr_winsys_bo *bo, bool reserve);
+   /* Writes the CPU caches back over a range of a buffer created with
+    * PVR_WINSYS_BO_FLAG_CPU_CACHED, and drops them too where invalidate is set.
+    */
+   VkResult (*buffer_sync)(struct pvr_winsys_bo *bo,
+                           uint64_t offset,
+                           uint64_t size,
+                           bool invalidate);
 
    VkResult (*heap_alloc)(struct pvr_winsys_heap *heap,
                           uint64_t size,
                           uint64_t alignment,
                           struct pvr_winsys_vma **vma_out);
+   /* Optional: an allocation at addr, or from the top of the heap with high
+    * (pvr_winsys_helper_heap_alloc_placed()), for buffer device address
+    * capture and replay.
+    */
+   VkResult (*heap_alloc_placed)(struct pvr_winsys_heap *heap,
+                                 pvr_dev_addr_t addr,
+                                 bool high,
+                                 uint64_t size,
+                                 uint64_t alignment,
+                                 struct pvr_winsys_vma **vma_out);
    void (*heap_free)(struct pvr_winsys_vma *vma);
 
    VkResult (*vma_map)(struct pvr_winsys_vma *vma,
@@ -391,6 +443,20 @@ struct pvr_winsys_ops {
                        uint64_t size,
                        pvr_dev_addr_t *dev_addr_out);
    void (*vma_unmap)(struct pvr_winsys_vma *vma);
+   /* Optional: maps size bytes of bo from offset at vma_offset in vma, which
+    * then holds as many buffers as are mapped into it so (vma_map maps one at
+    * its start), each taken away with vma_unmap_range. Offsets and sizes are
+    * multiples of the heap's page size.
+    */
+   VkResult (*vma_map_range)(struct pvr_winsys_vma *vma,
+                             uint64_t vma_offset,
+                             struct pvr_winsys_bo *bo,
+                             uint64_t offset,
+                             uint64_t size);
+   void (*vma_unmap_range)(struct pvr_winsys_vma *vma,
+                           uint64_t vma_offset,
+                           struct pvr_winsys_bo *bo,
+                           uint64_t size);
 
    VkResult (*free_list_create)(
       struct pvr_winsys *ws,
@@ -465,19 +531,58 @@ struct pvr_winsys {
    int display_fd;
 
    const VkAllocationCallbacks *alloc;
+   /* The winsys of a physical device lives as long as the instance, that of a
+    * logical device as long as the device.
+    */
+   VkSystemAllocationScope alloc_scope;
 
    struct {
       bool supports_threaded_submit : 1;
+      bool supports_cpu_cached : 1;
+      bool supports_timestamps : 1;
+      /* Where the GPU needs it, the kernel keeps jobs whose shaders read
+       * through the TPU apart from other jobs, those of other queues and
+       * processes too: geometry jobs from fragment and transfer jobs, compute
+       * jobs from all.
+       */
+      bool supports_texture_reads : 1;
    } features;
+
+   /* Job submissions to the kernel: a ticket taken before each, and the
+    * highest ticket of one that succeeded. The kernel flushes the GPU MMU of
+    * new mappings at the start of a job submission only
+    * (pvr_arch_tess_heap_grow()).
+    */
+   uint32_t job_submit_tickets;
+   uint32_t job_submit_done;
 
    const struct pvr_winsys_ops *ops;
 };
+
+/* Records that the job submission of @ticket succeeded. */
+static inline void pvr_winsys_job_submitted(struct pvr_winsys *ws,
+                                            uint32_t ticket)
+{
+   uint32_t done = p_atomic_read(&ws->job_submit_done);
+
+   /* The highest ticket stays; tickets wrap, so their difference decides. */
+   while ((int32_t)(ticket - done) > 0) {
+      const uint32_t prev =
+         p_atomic_cmpxchg(&ws->job_submit_done, done, ticket);
+
+      if (prev == done)
+         break;
+
+      done = prev;
+   }
+}
 
 void pvr_winsys_destroy(struct pvr_winsys *ws);
 VkResult pvr_winsys_create(const char *render_path,
                            const char *display_path,
                            bool keep_display_master,
                            const VkAllocationCallbacks *alloc,
+                           VkSystemAllocationScope alloc_scope,
                            struct pvr_winsys **ws_out);
 
 #endif /* PVR_WINSYS_H */

@@ -100,6 +100,12 @@ struct poly_tess_params {
     * dynamically in the TES.
     */
    uint32_t ccw;
+
+   /* Drivers that draw the index buffer directly, with the TES as the
+    * hardware vertex shader, ask here for the triangles to be written
+    * counter-clockwise into it instead.
+    */
+   uint32_t ccw_indices;
 } PACKED;
-static_assert(sizeof(struct poly_tess_params) == 34 * 4,
-              "struct poly_tess_params must be 34 words");
+static_assert(sizeof(struct poly_tess_params) == 35 * 4,
+              "struct poly_tess_params must be 35 words");

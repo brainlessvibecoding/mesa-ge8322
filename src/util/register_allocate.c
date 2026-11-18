@@ -1121,6 +1121,55 @@ ra_get_best_spill_node(struct ra_graph *g)
 }
 
 /**
+ * Fills nodes with up to count nodes to be spilled, best first: the nodes
+ * that ra_get_best_spill_node() would return one after the other if each
+ * node it returned were given a spill cost of 0, found in one pass over the
+ * graph. Returns the number of nodes found.
+ */
+unsigned
+ra_get_best_spill_nodes(struct ra_graph *g, unsigned count, unsigned *nodes)
+{
+   float *ratios = malloc(count * sizeof(*ratios));
+   unsigned found = 0;
+
+   if (!ratios)
+      return 0;
+
+   for (unsigned n = 0; n < g->count; n++) {
+      float cost = g->nodes_extra[n].spill_cost;
+
+      if (cost <= 0.0f)
+         continue;
+
+      if (BITSET_TEST(g->tmp.in_stack, n))
+         continue;
+
+      float ratio = ra_get_spill_benefit(g, n) / cost;
+      if (!(ratio > 0.0f))
+         continue;
+
+      /* Behind the nodes with the same ratio, which come first by number. */
+      unsigned i = found;
+      while (i > 0 && ratio > ratios[i - 1])
+         i--;
+
+      if (i == count)
+         continue;
+
+      unsigned last = MIN2(found, count - 1);
+      memmove(&nodes[i + 1], &nodes[i], (last - i) * sizeof(*nodes));
+      memmove(&ratios[i + 1], &ratios[i], (last - i) * sizeof(*ratios));
+      nodes[i] = n;
+      ratios[i] = ratio;
+      found = MIN2(found + 1, count);
+   }
+
+   free(ratios);
+
+   return found;
+}
+
+/**
  * Only nodes with a spill cost set (cost != 0.0) will be considered
  * for register spilling.
  */

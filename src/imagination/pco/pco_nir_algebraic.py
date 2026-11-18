@@ -7,6 +7,8 @@ import math
 
 a = 'a'
 b = 'b'
+c = 'c'
+d = 'd'
 
 lower_algebraic = []
 lower_algebraic_late = []
@@ -32,12 +34,31 @@ def lowered_fround_even(src):
 
 lower_algebraic.append((('fround_even', a), lowered_fround_even(a)))
 
-# Since fceil/ffloor preserve signed-zero, this ftrunc lowering does so too.
-lower_ftrunc = [
-    (('ftrunc', a) , ('bcsel', ('flt', a, 0.0), ('fceil', a), ('ffloor', a)))
-]      
+# frcp takes an instruction group of its own, an fmul can share one, so take
+# one reciprocal of a product instead of the product of two, as in
+# (x / a) * (y / b).
+lower_rcp_product = [
+   (('~fmul', ('frcp(is_used_once)', a), ('frcp(is_used_once)', b)),
+    ('frcp', ('fmul', a, b))),
+   (('~fmul', ('fmul(is_used_once)', a, ('frcp(is_used_once)', b)),
+              ('fmul(is_used_once)', c, ('frcp(is_used_once)', d))),
+    ('fmul', ('fmul', a, c), ('frcp', ('fmul', b, d)))),
+]
 
-lower_algebraic.extend(lower_ftrunc)
+lower_algebraic.extend(lower_rcp_product)
+
+# ffloor(fabs(a)) is never negative, so copying the sign of a back onto it
+# keeps signed zero, e.g. ftrunc(-0.5) is -0.0.
+#
+# This is done late: until then nir_opt_algebraic drops an ftrunc of a value
+# that is integral already, e.g. the one it makes of i2f(f2i(ftrunc(a))), and
+# it cannot tell that a fcopysign_pco of an integral value is integral too.
+lower_ftrunc = [
+    (('ftrunc', 'a(is_not_negative)'), ('ffloor', a)),
+    (('ftrunc', a), ('fcopysign_pco', ('ffloor', ('fabs', a)), a)),
+]
+
+lower_algebraic_late.extend(lower_ftrunc)
 
 lower_insert_extract = [
    (('insert_u8', 'a@32', b), ('bitfield_insert', 0, a, ('imul', b, 8), 8)),

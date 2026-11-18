@@ -90,6 +90,27 @@ VkResult pvr_winsys_helper_heap_alloc(struct pvr_winsys_heap *const heap,
                                       uint64_t alignment,
                                       struct pvr_winsys_vma *const vma_out)
 {
+   return pvr_winsys_helper_heap_alloc_placed(heap,
+                                              PVR_DEV_ADDR_INVALID,
+                                              false,
+                                              size,
+                                              alignment,
+                                              vma_out);
+}
+
+/* An allocation at a given address, as the replay of a capture asks for, or,
+ * with high, from the top of the heap down, where the allocations to be
+ * captured keep out of the way of the others, so that a replay finds their
+ * addresses free.
+ */
+VkResult
+pvr_winsys_helper_heap_alloc_placed(struct pvr_winsys_heap *const heap,
+                                    pvr_dev_addr_t addr,
+                                    bool high,
+                                    uint64_t size,
+                                    uint64_t alignment,
+                                    struct pvr_winsys_vma *const vma_out)
+{
    struct pvr_winsys_vma vma = {
       .heap = heap,
    };
@@ -108,12 +129,26 @@ VkResult pvr_winsys_helper_heap_alloc(struct pvr_winsys_heap *const heap,
    vma.size = size;
 
    pthread_mutex_lock(&heap->lock);
-   vma.dev_addr =
-      PVR_DEV_ADDR(util_vma_heap_alloc(&heap->vma_heap, size, heap->page_size));
+   if (addr.addr) {
+      if (addr.addr % alignment == 0 && addr.addr + size > addr.addr &&
+          util_vma_heap_alloc_addr(&heap->vma_heap, addr.addr, size)) {
+         vma.dev_addr = addr;
+      }
+   } else {
+      const bool alloc_high = heap->vma_heap.alloc_high;
+
+      heap->vma_heap.alloc_high = high;
+      vma.dev_addr = PVR_DEV_ADDR(
+         util_vma_heap_alloc(&heap->vma_heap, size, heap->page_size));
+      heap->vma_heap.alloc_high = alloc_high;
+   }
    pthread_mutex_unlock(&heap->lock);
 
-   if (!vma.dev_addr.addr)
-      return vk_error(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   if (!vma.dev_addr.addr) {
+      return vk_error(NULL,
+                      addr.addr ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS
+                                : VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
 
    p_atomic_inc(&heap->ref_count);
 
@@ -304,11 +339,18 @@ static void pvr_setup_static_vdm_sync(uint8_t *const pds_ptr,
                     PDS_GENERATE_CODEDATA_SEGMENTS);
 }
 
+/* The program of the pixel event of every render: it writes the PBE state
+ * words of as many render targets as a render can have into the shared
+ * registers, where the end-of-tile program takes them from, so that the
+ * program does not depend on the render targets.
+ */
 static void
 pvr_setup_static_pixel_event_program(uint8_t *const pds_ptr,
                                      uint64_t pds_eot_offset_in_bytes)
 {
-   struct pvr_pds_event_program pixel_event_program = { 0 };
+   struct pvr_pds_event_program pixel_event_program = {
+      .num_emit_word_pairs = PVR_MAX_COLOR_ATTACHMENTS,
+   };
 
    pvr_pds_generate_pixel_event(&pixel_event_program,
                                 (uint32_t *)&pds_ptr[pds_eot_offset_in_bytes],
@@ -318,6 +360,7 @@ pvr_setup_static_pixel_event_program(uint8_t *const pds_ptr,
 
 VkResult
 pvr_winsys_helper_fill_static_memory(struct pvr_winsys *const ws,
+                                     const struct pvr_device_info *dev_info,
                                      struct pvr_winsys_vma *const general_vma,
                                      struct pvr_winsys_vma *const pds_vma,
                                      struct pvr_winsys_vma *const usc_vma)
@@ -345,6 +388,7 @@ pvr_winsys_helper_fill_static_memory(struct pvr_winsys *const ws,
                                         pds_vma->heap->static_data_offsets.eot);
 
    pvr_setup_static_yuv_csc_table(
+      dev_info,
       general_vma->bo->map,
       general_vma->heap->static_data_offsets.yuv_csc);
 

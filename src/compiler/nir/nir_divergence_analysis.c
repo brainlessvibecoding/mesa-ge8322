@@ -413,8 +413,10 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_noperspective_varyings_pan:
    case nir_intrinsic_load_multisampled_pan:
    case nir_intrinsic_load_rt_conversion_pan:
-   case nir_intrinsic_subgroup_barrier_index_intel:
    case nir_intrinsic_load_fs_meta_pco:
+   case nir_intrinsic_load_depth_clamp_pco:
+   case nir_intrinsic_load_shared_reg_alloc_size_pco:
+   case nir_intrinsic_subgroup_barrier_index_intel:
       is_divergent = false;
       break;
 
@@ -902,21 +904,21 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_depth_texture_kk:
    case nir_intrinsic_load_sampler_handle_kk:
    case nir_intrinsic_load_viewport_z_range_kk:
-   case nir_intrinsic_load_texture_scale:
-   case nir_intrinsic_load_inline_data_intel:
-   case nir_intrinsic_load_push_data_intel:
-   case nir_intrinsic_resource_intel:
-   case nir_intrinsic_load_push_constant:
    case nir_intrinsic_load_tex_state_pco:
    case nir_intrinsic_load_smp_state_pco:
    case nir_intrinsic_load_tex_meta_pco:
    case nir_intrinsic_load_smp_meta_pco:
-   case nir_intrinsic_smp_pco:
-   case nir_intrinsic_smp_coeffs_pco:
-   case nir_intrinsic_smp_raw_pco:
+   case nir_intrinsic_load_packed_sample_location_pco:
+   case nir_intrinsic_is_null_descriptor:
    case nir_intrinsic_pack_pco:
+   case nir_intrinsic_unpack_pco:
    case nir_intrinsic_pck_prog_pco:
-   case nir_intrinsic_unpack_pco: {
+   case nir_intrinsic_vector_extract_pco:
+   case nir_intrinsic_load_texture_scale:
+   case nir_intrinsic_load_inline_data_intel:
+   case nir_intrinsic_load_push_data_intel:
+   case nir_intrinsic_resource_intel:
+   case nir_intrinsic_load_push_constant: {
       unsigned num_srcs = nir_intrinsic_infos[instr->intrinsic].num_srcs;
       for (unsigned i = 0; i < num_srcs; i++) {
          if (src_divergent(instr->src[i], state)) {
@@ -1052,6 +1054,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_global_atomic_nv:
    case nir_intrinsic_global_atomic_swap_nv:
    case nir_intrinsic_global_atomic_pco:
+   case nir_intrinsic_global_atomic_swap_pco:
    case nir_intrinsic_atomic_counter_add:
    case nir_intrinsic_atomic_counter_min:
    case nir_intrinsic_atomic_counter_max:
@@ -1181,10 +1184,25 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_global_transpose_amd:
    case nir_intrinsic_load_deref_transpose_amd:
    case nir_intrinsic_load_global_tr_amd:
+   case nir_intrinsic_smp_pco:
+   case nir_intrinsic_smp_coeffs_pco:
+   case nir_intrinsic_smp_raw_pco:
+   case nir_intrinsic_alphatst_pco:
+   case nir_intrinsic_load_instance_num_pco:
+   case nir_intrinsic_load_slot_num_pco:
+   case nir_intrinsic_load_cluster_num_pco:
+   case nir_intrinsic_load_savmsk_vm_pco:
+   case nir_intrinsic_load_face_ccw_pco:
+   case nir_intrinsic_load_front_face_op_pco:
+   case nir_intrinsic_load_vtxin_pco:
+   case nir_intrinsic_load_coeff_pco:
+   case nir_intrinsic_dma_ld_pco:
+   case nir_intrinsic_dma_flush_pco:
+   case nir_intrinsic_load_tiled_offset_pco:
+   case nir_intrinsic_load_tile_coord_pco:
+   case nir_intrinsic_load_fs_coeffs_pco:
    case nir_intrinsic_trace_ray_intel:
    case nir_intrinsic_smp_write_pco:
-   case nir_intrinsic_load_instance_num_pco:
-   case nir_intrinsic_load_savmsk_vm_pco:
       is_divergent = true;
       break;
 

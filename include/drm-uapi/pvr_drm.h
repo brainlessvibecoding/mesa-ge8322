@@ -108,6 +108,7 @@ struct drm_pvr_obj_array {
 #define DRM_IOCTL_PVR_CREATE_HWRT_DATASET PVR_IOCTL(0x0b, DRM_IOWR, create_hwrt_dataset)
 #define DRM_IOCTL_PVR_DESTROY_HWRT_DATASET PVR_IOCTL(0x0c, DRM_IOW, destroy_hwrt_dataset)
 #define DRM_IOCTL_PVR_SUBMIT_JOBS PVR_IOCTL(0x0d, DRM_IOW, submit_jobs)
+#define DRM_IOCTL_PVR_SYNC_BO PVR_IOCTL(0x0e, DRM_IOW, sync_bo)
 
 /**
  * DOC: PowerVR IOCTL DEV_QUERY interface
@@ -188,6 +189,33 @@ struct drm_pvr_dev_query_runtime_info {
 	 * memory available to a compute kernel, in dwords.
 	 */
 	__u32 cdm_max_local_mem_size_regs;
+
+	/**
+	 * @fbcdc_version: Version of the frame buffer compression of the GPU
+	 * if jobs that write compressed images must ask the kernel to
+	 * invalidate the decompression caches after them
+	 * (%DRM_PVR_SUBMIT_JOB_FRAG_CMD_FBDC_INVALIDATE,
+	 * %DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_FBDC_INVALIDATE), as the firmware
+	 * does not; 0 if those flags are not accepted.
+	 */
+	__u32 fbcdc_version;
+
+	/** @_padding_24: Reserved. This field must be zeroed. */
+	__u32 _padding_24;
+
+	/**
+	 * @fbc_window_base: Start of the device-virtual addresses at which this
+	 * file maps its compressed images, if @fbcdc_version is not 0, or 0 if
+	 * it has none. The decompression caches tell images apart by their
+	 * device-virtual addresses alone, so the images of two files at the
+	 * same addresses would be read through each other's tiles: each file
+	 * gets a window of its own, outside the heaps, which only it can map
+	 * into.
+	 */
+	__u64 fbc_window_base;
+
+	/** @fbc_window_size: Size of the window at @fbc_window_base, or 0. */
+	__u64 fbc_window_size;
 };
 
 /**
@@ -553,14 +581,20 @@ struct drm_pvr_ioctl_dev_query_args {
  * CPU mapping options
  *    :DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS: Allow userspace to map and access the contents of this
  *       memory. It is not valid to specify this flag with DRM_PVR_BO_PM_FW_PROTECT.
+ *    :DRM_PVR_BO_CPU_CACHED: Map this memory cached on the CPU instead of write-combined, for
+ *       memory the CPU reads. Where the device is not coherent with the CPU caches, userspace
+ *       makes its writes visible to the device, and the device's writes visible to it, with
+ *       %DRM_IOCTL_PVR_SYNC_BO. Where the device is coherent (the dma-coherent property in
+ *       devicetree), all memory is mapped cached and the flag changes nothing.
  */
 #define DRM_PVR_BO_BYPASS_DEVICE_CACHE _BITULL(0)
 #define DRM_PVR_BO_PM_FW_PROTECT _BITULL(1)
 #define DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS _BITULL(2)
-/* Bits 3..63 are reserved. */
+#define DRM_PVR_BO_CPU_CACHED _BITULL(3)
+/* Bits 4..63 are reserved. */
 
 #define DRM_PVR_BO_FLAGS_MASK (DRM_PVR_BO_BYPASS_DEVICE_CACHE | DRM_PVR_BO_PM_FW_PROTECT | \
-			       DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS)
+			       DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS | DRM_PVR_BO_CPU_CACHED)
 
 /**
  * struct drm_pvr_ioctl_create_bo_args - Arguments for %DRM_IOCTL_PVR_CREATE_BO
@@ -612,6 +646,60 @@ struct drm_pvr_ioctl_get_bo_mmap_offset_args {
 
 	/** @offset: [OUT] Fake offset to use in the real mmap call. */
 	__u64 offset;
+};
+
+/**
+ * DOC: PowerVR IOCTL SYNC_BO interface
+ */
+
+/**
+ * enum drm_pvr_sync_bo_op_type - Cache maintenance done by a &struct drm_pvr_sync_bo_op.
+ */
+enum drm_pvr_sync_bo_op_type {
+	/**
+	 * @DRM_PVR_SYNC_BO_OP_CPU_CACHE_FLUSH: Write the CPU caches back, so that the device
+	 * sees what the CPU wrote.
+	 */
+	DRM_PVR_SYNC_BO_OP_CPU_CACHE_FLUSH = 0,
+
+	/**
+	 * @DRM_PVR_SYNC_BO_OP_CPU_CACHE_FLUSH_AND_INVALIDATE: Write the CPU caches back and
+	 * drop what they hold, so that the CPU then reads what the device wrote.
+	 */
+	DRM_PVR_SYNC_BO_OP_CPU_CACHE_FLUSH_AND_INVALIDATE = 1,
+};
+
+/**
+ * struct drm_pvr_sync_bo_op - One range of a buffer object for %DRM_IOCTL_PVR_SYNC_BO.
+ */
+struct drm_pvr_sync_bo_op {
+	/** @handle: [IN] GEM handle of the buffer object. */
+	__u32 handle;
+
+	/** @type: [IN] One of &enum drm_pvr_sync_bo_op_type. */
+	__u32 type;
+
+	/**
+	 * @offset: [IN] Offset of the range in the buffer object, in bytes. The range is widened
+	 * to whole CPU cache lines.
+	 */
+	__u64 offset;
+
+	/** @size: [IN] Size of the range in bytes. */
+	__u64 size;
+};
+
+/**
+ * struct drm_pvr_ioctl_sync_bo_args - Arguments for %DRM_IOCTL_PVR_SYNC_BO
+ *
+ * Keeps the CPU caches and the device in step for ranges of buffer objects created with
+ * %DRM_PVR_BO_CPU_CACHED, which the CPU maps cached where the device does not snoop its caches.
+ * Ranges of buffer objects mapped write-combined need nothing and are accepted; ranges of
+ * imported buffer objects are not.
+ */
+struct drm_pvr_ioctl_sync_bo_args {
+	/** @ops: [IN] Array of &struct drm_pvr_sync_bo_op, done in order. */
+	struct drm_pvr_obj_array ops;
 };
 
 /**
@@ -1112,6 +1200,14 @@ struct drm_pvr_sync_op {
  *
  *    Forces to use single core in a multi core device.
  *
+ * .. c:macro:: DRM_PVR_SUBMIT_JOB_GEOM_CMD_TEXTURE_READS
+ *
+ *    The shaders of the geometry job read textures or images. On a GPU
+ *    whose texture unit returns wrong texels while the geometry and the
+ *    fragment data masters read through it at the same time, the kernel
+ *    keeps the job from running beside fragment and transfer jobs.
+ *    Accepted from version 1.3 of the interface.
+ *
  * .. c:macro:: DRM_PVR_SUBMIT_JOB_GEOM_CMD_FLAGS_MASK
  *
  *    Logical OR of all the geometry cmd flags.
@@ -1119,10 +1215,12 @@ struct drm_pvr_sync_op {
 #define DRM_PVR_SUBMIT_JOB_GEOM_CMD_FIRST _BITULL(0)
 #define DRM_PVR_SUBMIT_JOB_GEOM_CMD_LAST _BITULL(1)
 #define DRM_PVR_SUBMIT_JOB_GEOM_CMD_SINGLE_CORE _BITULL(2)
+#define DRM_PVR_SUBMIT_JOB_GEOM_CMD_TEXTURE_READS _BITULL(3)
 #define DRM_PVR_SUBMIT_JOB_GEOM_CMD_FLAGS_MASK                                 \
 	(DRM_PVR_SUBMIT_JOB_GEOM_CMD_FIRST |                                   \
 	 DRM_PVR_SUBMIT_JOB_GEOM_CMD_LAST |                                    \
-	 DRM_PVR_SUBMIT_JOB_GEOM_CMD_SINGLE_CORE)
+	 DRM_PVR_SUBMIT_JOB_GEOM_CMD_SINGLE_CORE |                             \
+	 DRM_PVR_SUBMIT_JOB_GEOM_CMD_TEXTURE_READS)
 
 /**
  * DOC: Flags for SUBMIT_JOB ioctl fragment command.
@@ -1157,6 +1255,13 @@ struct drm_pvr_sync_op {
  *
  *    Disable pixel merging for this render.
  *
+ * .. c:macro:: DRM_PVR_SUBMIT_JOB_FRAG_CMD_FBDC_INVALIDATE
+ *
+ *    This render writes compressed images: invalidate the frame buffer
+ *    decompression caches once it is done, before the jobs that depend on it
+ *    or come after it on its queue start. Only accepted where
+ *    &drm_pvr_dev_query_runtime_info.fbcdc_version is not 0.
+ *
  * .. c:macro:: DRM_PVR_SUBMIT_JOB_FRAG_CMD_FLAGS_MASK
  *
  *    Logical OR of all the fragment cmd flags.
@@ -1169,6 +1274,7 @@ struct drm_pvr_sync_op {
 #define DRM_PVR_SUBMIT_JOB_FRAG_CMD_GET_VIS_RESULTS _BITULL(5)
 #define DRM_PVR_SUBMIT_JOB_FRAG_CMD_PARTIAL_RENDER _BITULL(6)
 #define DRM_PVR_SUBMIT_JOB_FRAG_CMD_DISABLE_PIXELMERGE _BITULL(7)
+#define DRM_PVR_SUBMIT_JOB_FRAG_CMD_FBDC_INVALIDATE _BITULL(8)
 #define DRM_PVR_SUBMIT_JOB_FRAG_CMD_FLAGS_MASK                                 \
 	(DRM_PVR_SUBMIT_JOB_FRAG_CMD_SINGLE_CORE |                             \
 	 DRM_PVR_SUBMIT_JOB_FRAG_CMD_DEPTHBUFFER |                             \
@@ -1177,7 +1283,8 @@ struct drm_pvr_sync_op {
 	 DRM_PVR_SUBMIT_JOB_FRAG_CMD_SCRATCHBUFFER |                           \
 	 DRM_PVR_SUBMIT_JOB_FRAG_CMD_GET_VIS_RESULTS |                         \
 	 DRM_PVR_SUBMIT_JOB_FRAG_CMD_PARTIAL_RENDER |                          \
-	 DRM_PVR_SUBMIT_JOB_FRAG_CMD_DISABLE_PIXELMERGE)
+	 DRM_PVR_SUBMIT_JOB_FRAG_CMD_DISABLE_PIXELMERGE |                      \
+	 DRM_PVR_SUBMIT_JOB_FRAG_CMD_FBDC_INVALIDATE)
 
 /**
  * DOC: Flags for SUBMIT_JOB ioctl compute command.
@@ -1190,15 +1297,60 @@ struct drm_pvr_sync_op {
  *
  *    Forces to use single core in a multi core device.
  *
+ * .. c:macro:: DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_TIMESTAMP
+ *
+ *    The job writes a timestamp instead of running a compute kernel: its
+ *    command stream is a &struct drm_pvr_timestamp_cmd, and no other flag may
+ *    be set. Supported from driver version 1.2.
+ *
+ * .. c:macro:: DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_TEXTURE_READS
+ *
+ *    The kernel of the compute job reads textures or images. On a GPU whose
+ *    texture unit returns wrong texels while two data masters read through
+ *    it at the same time, the kernel keeps other jobs from overlapping this
+ *    one, as %DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_PREVENT_ALL_OVERLAP does.
+ *    Accepted from version 1.3 of the interface.
+ *
  * .. c:macro:: DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_FLAGS_MASK
  *
  *    Logical OR of all the compute cmd flags.
  */
 #define DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_PREVENT_ALL_OVERLAP _BITULL(0)
 #define DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_SINGLE_CORE _BITULL(1)
+#define DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_TIMESTAMP _BITULL(2)
+#define DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_TEXTURE_READS _BITULL(3)
 #define DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_FLAGS_MASK         \
 	(DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_PREVENT_ALL_OVERLAP | \
-	 DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_SINGLE_CORE)
+	 DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_SINGLE_CORE |         \
+	 DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_TIMESTAMP |           \
+	 DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_TEXTURE_READS)
+
+/**
+ * struct drm_pvr_timestamp_cmd - Command stream of a timestamp job
+ *
+ * Once the dependencies of the job have been met, the firmware writes the
+ * time in nanoseconds of %CLOCK_MONOTONIC as a 64-bit value at @offset, with a
+ * resolution of 256 cycles of the GPU core clock, and then the 32-bit value 1
+ * at @available_offset. Both go to the buffer object @handle, which must have
+ * been created with %DRM_PVR_BO_BYPASS_DEVICE_CACHE; the kernel maps it in the
+ * firmware's address space for as long as the object lives.
+ */
+struct drm_pvr_timestamp_cmd {
+	/** @handle: Handle of the buffer object. */
+	__u32 handle;
+
+	/** @_padding_4: Reserved. This field must be zeroed. */
+	__u32 _padding_4;
+
+	/** @offset: Offset of the timestamp in the object, a multiple of 8. */
+	__u64 offset;
+
+	/**
+	 * @available_offset: Offset of the word that marks the timestamp as
+	 * written, a multiple of 4.
+	 */
+	__u64 available_offset;
+};
 
 /**
  * DOC: Flags for SUBMIT_JOB ioctl transfer command.
@@ -1207,14 +1359,21 @@ struct drm_pvr_sync_op {
  *
  *    Forces job to use a single core in a multi core device.
  *
+ * .. c:macro:: DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_FBDC_INVALIDATE
+ *
+ *    As %DRM_PVR_SUBMIT_JOB_FRAG_CMD_FBDC_INVALIDATE, for a transfer that
+ *    writes compressed images.
+ *
  * .. c:macro:: DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_FLAGS_MASK
  *
  *    Logical OR of all the transfer cmd flags.
  */
 #define DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_SINGLE_CORE _BITULL(0)
+#define DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_FBDC_INVALIDATE _BITULL(1)
 
-#define DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_FLAGS_MASK \
-	DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_SINGLE_CORE
+#define DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_FLAGS_MASK     \
+	(DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_SINGLE_CORE | \
+	 DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_FBDC_INVALIDATE)
 
 /**
  * enum drm_pvr_job_type - Arguments for &struct drm_pvr_job.job_type

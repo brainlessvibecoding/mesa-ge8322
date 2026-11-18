@@ -26,6 +26,13 @@ struct pvr_render_ctx;
 struct pvr_compute_ctx;
 struct pvr_transfer_ctx;
 
+enum pvr_queue_family {
+   PVR_QUEUE_FAMILY_UNIVERSAL,
+   PVR_QUEUE_FAMILY_COMPUTE,
+   PVR_QUEUE_FAMILY_TRANSFER,
+   PVR_QUEUE_FAMILY_COUNT,
+};
+
 struct pvr_queue {
    struct vk_queue vk;
 
@@ -36,8 +43,47 @@ struct pvr_queue {
    struct pvr_compute_ctx *query_ctx;
    struct pvr_transfer_ctx *transfer_ctx;
 
+   /* Kept from one submission to the next: barriers and semaphore signals
+    * also cover the jobs of earlier submissions. For each job type, the
+    * syncobj its jobs signal, and the one its next job waits for, which the
+    * waits are merged into; both made at their first use and kept, as a
+    * syncobj takes the fence a job or a transfer gives it, and those who wait
+    * take the fence it has then. last_job_signal_sync is NULL until a job of
+    * the type was submitted, next_job_wait_sync while the next job of the
+    * type has nothing to wait for.
+    */
+   struct vk_sync *job_signal_sync[PVR_JOB_TYPE_MAX];
+   struct vk_sync *job_wait_sync[PVR_JOB_TYPE_MAX];
    struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
+
+   /* The jobs of each type submitted so far, and for the jobs of each type
+    * how many of each type they are after: those their next job waits for, or
+    * a job of theirs before it waited for. The jobs of a type start in the
+    * order of their submission, so a barrier need not make them wait again
+    * for what an earlier one waited for, nor for their own type.
+    */
+   uint32_t job_count[PVR_JOB_TYPE_MAX];
+   uint32_t jobs_waited_for[PVR_JOB_TYPE_MAX][PVR_JOB_TYPE_MAX];
+
+   /* For each job type, the types whose last job its next job waits for, as
+    * barriers made it depend on them: taken when the job is submitted, so
+    * that a barrier costs no syncobj.
+    */
+   uint32_t job_deps[PVR_JOB_TYPE_MAX];
+
+   /* True if a render whose vertex shaders read through the TPU was
+    * submitted since a transfer job last waited for the geometry jobs.
+    */
+   bool geom_smp_reads_pending;
+
+   /* The fences of the fragment jobs that ended the last two groups of
+    * renders, and the renders of the group since: at the end of a group the
+    * queue waits for the group two before it (pvr_queue_throttle_renders()).
+    */
+   struct vk_sync *render_group_syncs[2];
+   uint32_t render_group_idx;
+   uint32_t render_group_count;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)

@@ -58,8 +58,7 @@ static bool lower_tex_query_basic(nir_builder *b,
 
    switch (tex->op) {
    case nir_texop_query_levels:
-      data->common.uses.usclib = true;
-      new_def = usclib_tex_state_levels(b, tex_state);
+      new_def = nir_channel(b, tex_meta, PCO_IMAGE_META_LEVELS);
       break;
 
    case nir_texop_texture_samples:
@@ -76,22 +75,33 @@ static bool lower_tex_query_basic(nir_builder *b,
          break;
       }
 
-      nir_def *num_comps = nir_imm_int(b, tex->def.num_components);
-      nir_def *dim = nir_imm_int(b, tex->sampler_dim);
-      nir_def *is_array = nir_imm_bool(b, tex->is_array);
-      nir_def *is_image = nir_imm_bool(b, false);
+      /* The descriptor has the size at the base level, zero for null
+       * descriptors; the layers of arrays are not minified.
+       */
+      unsigned num_comps = tex->def.num_components;
+      unsigned num_minified = num_comps - tex->is_array;
       nir_def *lod = get_src_def(tex, nir_tex_src_lod);
-      nir_def *size_comps = usclib_tex_state_size(b,
-                                                  tex_state,
-                                                  num_comps,
-                                                  dim,
-                                                  is_array,
-                                                  is_image,
-                                                  lod);
+      if (lod && nir_src_is_const(nir_src_for_ssa(lod)) &&
+          !nir_src_as_uint(nir_src_for_ssa(lod))) {
+         lod = NULL;
+      }
 
-      data->common.uses.usclib = true;
+      nir_def *comps[3];
+      for (unsigned c = 0; c < num_comps; ++c) {
+         unsigned meta = PCO_IMAGE_META_SIZE_X + c;
 
-      new_def = nir_trim_vector(b, size_comps, tex->def.num_components);
+         if (tex->is_array && c == num_comps - 1)
+            meta = PCO_IMAGE_META_SIZE_Z;
+
+         comps[c] = nir_channel(b, tex_meta, meta);
+         if (lod && c < num_minified) {
+            comps[c] = nir_umax(b,
+                                nir_ushr(b, comps[c], lod),
+                                nir_umin_imm(b, comps[c], 1));
+         }
+      }
+
+      new_def = nir_vec(b, comps, num_comps);
       break;
    }
 
@@ -427,6 +437,32 @@ lower_tex_gather(nir_builder *b, nir_tex_instr *tex, nir_def *raw_data)
    return nir_swizzle(b, raw_data, swiz, ARRAY_SIZE(swiz));
 }
 
+/* Puts the texel pairs of a gather in a mirrored period back in coordinate
+ * order (usclib_tex_flip_npot_mirrored()).
+ */
+static nir_def *lower_tex_gather_mirrored(nir_builder *b,
+                                          nir_def *data,
+                                          nir_def *tex_state,
+                                          nir_def *smp_state,
+                                          nir_def *coords)
+{
+   static const unsigned swap_u[] = { 1, 0, 3, 2 };
+   static const unsigned swap_v[] = { 3, 2, 1, 0 };
+
+   nir_def *mirrored =
+      usclib_tex_flip_npot_mirrored(b, tex_state, smp_state, coords);
+
+   data = nir_bcsel(b,
+                    nir_test_mask(b, mirrored, 1),
+                    nir_swizzle(b, data, swap_u, ARRAY_SIZE(swap_u)),
+                    data);
+
+   return nir_bcsel(b,
+                    nir_test_mask(b, mirrored, 2),
+                    nir_swizzle(b, data, swap_v, ARRAY_SIZE(swap_v)),
+                    data);
+}
+
 static nir_def *lower_tex_shadow(nir_builder *b,
                                  nir_def *data,
                                  nir_def *comparator,
@@ -440,6 +476,380 @@ static nir_def *lower_tex_shadow(nir_builder *b,
    }
 
    return nir_vec(b, result_comps, data->num_components);
+}
+
+/* Emits the sample of a texture instruction other than an LOD query. */
+static nir_def *emit_tex_sample(nir_builder *b,
+                                nir_tex_instr *tex,
+                                pco_smp_params params,
+                                nir_def *float_coords,
+                                nir_def *tex_meta,
+                                bool use_int_coords,
+                                bool is_2d_view_of_3d,
+                                pco_data *data,
+                                const struct pvr_device_info *dev_info)
+{
+   nir_def *result;
+   nir_intrinsic_instr *smp;
+
+   switch (tex->op) {
+   case nir_texop_txf:
+   case nir_texop_txf_ms:
+      params.nncoords = !use_int_coords;
+
+      /* Without integer coordinates the texel is looked up at unnormalized
+       * float ones, which are taken at the texel's centre: at its edge the
+       * lookup can go to the texel before it, and coordinates that come from
+       * a float, folded from f2i and i2f into ftrunc(), can be -0.0, which
+       * the texture unit takes for a negative one.
+       */
+      if (!use_int_coords) {
+         /* process_coords() left the array index out of them. */
+         params.coords = nir_fadd_imm(b, params.coords, 0.5f);
+      }
+      FALLTHROUGH;
+
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txd:
+   case nir_texop_txl:
+      params.sample_components = tex->def.num_components;
+      smp = pco_emit_nir_smp(b, &params);
+      result = &smp->def;
+      break;
+
+   case nir_texop_tg4: {
+      /* A 2D view of a 3D image is sampled as 3D, with its slice as the
+       * third coordinate.
+       */
+      const bool fix_mirrored =
+         !PVR_HAS_FEATURE(dev_info, tpu_image_state_v2) &&
+         (tex->sampler_dim == GLSL_SAMPLER_DIM_2D || is_2d_view_of_3d);
+
+      /* These cores add a texel offset after mirroring, so the offset goes
+       * into the coordinates, which is the same for the other address modes.
+       */
+      if (fix_mirrored && params.offset) {
+         nir_def *size =
+            nir_channels(b, tex_meta, BITFIELD_RANGE(PCO_IMAGE_META_SIZE_X, 2));
+         nir_def *offset = nir_i2f32(b, nir_trim_vector(b, params.offset, 2));
+         nir_def *xy =
+            nir_ffma(b,
+                     offset,
+                     nir_frcp(b, nir_u2f32(b, nir_trim_vector(b, size, 2))),
+                     nir_trim_vector(b, float_coords, 2));
+
+         float_coords =
+            nir_vector_insert_imm(b, float_coords, nir_channel(b, xy, 0), 0);
+         float_coords =
+            nir_vector_insert_imm(b, float_coords, nir_channel(b, xy, 1), 1);
+         params.coords = float_coords;
+         params.offset = NULL;
+      }
+
+      params.sample_raw = true;
+      params.sample_components = tex->component + 1;
+      smp = pco_emit_nir_smp(b, &params);
+      result = lower_tex_gather(b, tex, &smp->def);
+
+      if (fix_mirrored) {
+         result =
+            lower_tex_gather_mirrored(b,
+                                      result,
+                                      params.tex_state,
+                                      params.smp_state,
+                                      nir_trim_vector(b, float_coords, 2));
+         data->common.uses.usclib = true;
+      }
+      break;
+   }
+
+   default:
+      UNREACHABLE("");
+   }
+
+   nir_intrinsic_set_access(smp, (enum gl_access_qualifier)tex->backend_flags);
+
+   return result;
+}
+
+/* frame_buffer_compression, bit 55 of image word 1. */
+#define TEX_STATE_DW3_FBC BITFIELD_BIT(55 - 32)
+
+/* In sampler word 0: addrmode_u (bits 41-43), addrmode_v (44-46) and
+ * addrmode_w (56-58), of which CLAMP_TO_BORDER and OGL_CLAMP have bit 2 set;
+ * magfilter (36-37), minfilter (38-39) and non_normalized_coords (49).
+ */
+#define SMP_STATE_DW1_BORDER_U BITFIELD_BIT(43 - 32)
+#define SMP_STATE_DW1_BORDER_V BITFIELD_BIT(46 - 32)
+#define SMP_STATE_DW1_BORDER_W BITFIELD_BIT(58 - 32)
+#define SMP_STATE_DW1_MAGFILTER_SHIFT (36 - 32)
+#define SMP_STATE_DW1_MINFILTER_SHIFT (38 - 32)
+#define SMP_STATE_DW1_NNCOORDS BITFIELD_BIT(49 - 32)
+
+/* Whether a texture instruction can sample a compressed image: those are 2D
+ * images of one level and layer in colour formats that are not integer.
+ */
+static bool tex_may_sample_fbc(const nir_tex_instr *tex,
+                               const struct pvr_device_info *dev_info,
+                               bool is_2d_view_of_3d)
+{
+   if (PVR_HAS_FEATURE(dev_info, tpu_image_state_v2))
+      return false;
+
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D || is_2d_view_of_3d ||
+       tex->is_shadow ||
+       nir_alu_type_get_base_type(tex->dest_type) != nir_type_float) {
+      return false;
+   }
+
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+   case nir_texop_txd:
+   case nir_texop_txf:
+   case nir_texop_tg4:
+      return true;
+
+   default:
+      return false;
+   }
+}
+
+/* The sampler words of a sample with its border address modes clamped to the
+ * edge where the image is compressed: CLAMP_TO_BORDER (4) becomes
+ * CLAMP_TO_EDGE (2).
+ */
+static nir_def *
+fbc_border_to_edge(nir_builder *b, nir_def *tex_state, nir_def *smp_state)
+{
+   nir_def *fbc =
+      nir_test_mask(b, nir_channel(b, tex_state, 3), TEX_STATE_DW3_FBC);
+   nir_def *smp_dw1 = nir_channel(b, smp_state, 1);
+   nir_def *border_bits = nir_iand_imm(
+      b,
+      smp_dw1,
+      SMP_STATE_DW1_BORDER_U | SMP_STATE_DW1_BORDER_V | SMP_STATE_DW1_BORDER_W);
+
+   border_bits = nir_bcsel(b, fbc, border_bits, nir_imm_int(b, 0));
+
+   nir_def *edge_dw1 =
+      nir_ixor(b,
+               smp_dw1,
+               nir_ior(b, border_bits, nir_ushr_imm(b, border_bits, 1)));
+
+   return nir_vector_insert_imm(b, smp_state, edge_dw1, 1);
+}
+
+/* A sample of a compressed image through a combined image sampler with a
+ * border address mode.
+ *
+ * The texture unit finds the header of a compressed tile from the texel's
+ * coordinates before it applies a border mode: in a border mode it returns 0
+ * for a compressed image, and outside it reads memory before the image's
+ * headers. The driver writes such samplers with the border modes clamped to
+ * the edge, and in the meta words the bits it changed and the border colour as
+ * the view reads it. The sample is taken clamped to the edge, and the border
+ * colour takes the part of the filter's footprint that lies outside.
+ *
+ * Where add is true, the image is one whose border colour the border table
+ * holds only roughly (an ETC2 block): the sample keeps its border modes, and
+ * the difference to the exact colour is added to the part outside.
+ */
+static nir_def *lower_tex_fbc_border(nir_builder *b,
+                                     nir_tex_instr *tex,
+                                     const pco_smp_params *params,
+                                     nir_def *axes,
+                                     nir_def *add,
+                                     nir_def *edge_smp_state,
+                                     nir_def *border_rg,
+                                     nir_def *border_ba,
+                                     nir_def *float_coords,
+                                     nir_def *tex_meta,
+                                     bool use_int_coords,
+                                     pco_data *data,
+                                     const struct pvr_device_info *dev_info)
+{
+   nir_def *smp_dw1 = nir_channel(b, params->smp_state, 1);
+
+   pco_smp_params edge = *params;
+   edge.smp_state = edge_smp_state;
+
+   nir_def *texel = emit_tex_sample(b,
+                                    tex,
+                                    edge,
+                                    float_coords,
+                                    tex_meta,
+                                    use_int_coords,
+                                    false,
+                                    data,
+                                    dev_info);
+
+   /* The border colour as the view reads it, which the driver keeps in the
+    * sampler's meta words in half floats.
+    */
+   nir_def *border =
+      nir_vec4(b,
+               nir_channel(b, nir_unpack_half_2x16(b, border_rg), 0),
+               nir_channel(b, nir_unpack_half_2x16(b, border_rg), 1),
+               nir_channel(b, nir_unpack_half_2x16(b, border_ba), 0),
+               nir_channel(b, nir_unpack_half_2x16(b, border_ba), 1));
+   if (tex->op != nir_texop_tg4)
+      border = nir_trim_vector(b, border, tex->def.num_components);
+
+   if (texel->bit_size != 32)
+      border = nir_f2fN(b, border, texel->bit_size);
+
+   nir_def *size =
+      nir_channels(b, tex_meta, BITFIELD_RANGE(PCO_IMAGE_META_SIZE_X, 2));
+   nir_def *border_u = nir_test_mask(b, axes, SMP_STATE_DW1_BORDER_U);
+   nir_def *border_v = nir_test_mask(b, axes, SMP_STATE_DW1_BORDER_V);
+
+   /* The coordinates in texels. */
+   nir_def *fsize = nir_u2f32(b, size);
+   nir_def *xy = nir_trim_vector(b, params->coords, 2);
+   if (params->proj)
+      xy = nir_fdiv(b, xy, params->proj);
+
+   nir_def *nncoords = nir_test_mask(b, smp_dw1, SMP_STATE_DW1_NNCOORDS);
+   nir_def *scale = nir_bcsel(b, nncoords, nir_imm_vec2(b, 1.0f, 1.0f), fsize);
+   nir_def *uv = nir_fmul(b, xy, scale);
+   if (params->offset)
+      uv = nir_fadd(b, uv, nir_i2f32(b, nir_trim_vector(b, params->offset, 2)));
+
+   nir_def *u = nir_channel(b, uv, 0);
+   nir_def *v = nir_channel(b, uv, 1);
+   nir_def *w = nir_channel(b, fsize, 0);
+   nir_def *h = nir_channel(b, fsize, 1);
+
+   if (tex->op == nir_texop_tg4) {
+      /* The texels in the order of a gather: (i0, j1), (i1, j1), (i1, j0),
+       * (i0, j0).
+       */
+      nir_def *i0 = nir_ffloor(b, nir_fadd_imm(b, u, -0.5f));
+      nir_def *j0 = nir_ffloor(b, nir_fadd_imm(b, v, -0.5f));
+      nir_def *i1 = nir_fadd_imm(b, i0, 1.0f);
+      nir_def *j1 = nir_fadd_imm(b, j0, 1.0f);
+
+      nir_def *in_i[2], *in_j[2];
+      nir_def *is[2] = { i0, i1 }, *js[2] = { j0, j1 };
+      for (unsigned i = 0; i < 2; i++) {
+         in_i[i] = nir_ior(
+            b,
+            nir_inot(b, border_u),
+            nir_iand(b, nir_fge_imm(b, is[i], 0.0f), nir_flt(b, is[i], w)));
+         in_j[i] = nir_ior(
+            b,
+            nir_inot(b, border_v),
+            nir_iand(b, nir_fge_imm(b, js[i], 0.0f), nir_flt(b, js[i], h)));
+      }
+
+      static const unsigned tap_i[] = { 0, 1, 1, 0 };
+      static const unsigned tap_j[] = { 1, 1, 0, 0 };
+      nir_def *colour = nir_channel(b, border, tex->component);
+      nir_def *comps[4];
+      for (unsigned t = 0; t < 4; t++) {
+         nir_def *tap = nir_channel(b, texel, t);
+         nir_def *outside = nir_bcsel(b, add, nir_fadd(b, tap, colour), colour);
+         comps[t] = nir_bcsel(b,
+                              nir_iand(b, in_i[tap_i[t]], in_j[tap_j[t]]),
+                              tap,
+                              outside);
+      }
+
+      return nir_vec(b, comps, 4);
+   }
+
+   /* The filter: the minification one where the level of detail is above 0,
+    * that is where the larger squared derivative in texels is above
+    * 2^(-2 bias).
+    */
+   nir_def *magfilter =
+      nir_ubitfield_extract_imm(b, smp_dw1, SMP_STATE_DW1_MAGFILTER_SHIFT, 2);
+   nir_def *minfilter =
+      nir_ubitfield_extract_imm(b, smp_dw1, SMP_STATE_DW1_MINFILTER_SHIFT, 2);
+
+   nir_def *minified;
+   if (params->lod_replace) {
+      minified = nir_fgt_imm(b, params->lod_replace, 0.0f);
+   } else if (!params->lod_ddx &&
+              b->shader->info.stage != MESA_SHADER_FRAGMENT) {
+      /* Implicit derivatives are those of a level of detail of 0 there. */
+      minified = params->lod_bias ? nir_fgt_imm(b, params->lod_bias, 0.0f)
+                                  : nir_imm_false(b);
+   } else {
+      nir_def *dx, *dy;
+      if (params->lod_ddx) {
+         dx = nir_fmul(b, nir_trim_vector(b, params->lod_ddx, 2), scale);
+         dy = nir_fmul(b, nir_trim_vector(b, params->lod_ddy, 2), scale);
+      } else {
+         nir_def *in_xy = nir_trim_vector(b, params->coords, 2);
+         dx = nir_fmul(b, nir_ddx(b, in_xy), scale);
+         dy = nir_fmul(b, nir_ddy(b, in_xy), scale);
+      }
+
+      nir_def *m = nir_fmax(b, nir_fdot2(b, dx, dx), nir_fdot2(b, dy, dy));
+      nir_def *threshold =
+         params->lod_bias
+            ? nir_fexp2(b, nir_fmul_imm(b, params->lod_bias, -2.0f))
+            : nir_imm_float(b, 1.0f);
+      minified = nir_flt(b, threshold, m);
+   }
+
+   /* Anything but POINT (0) filters between texels. */
+   nir_def *linear =
+      nir_ine_imm(b, nir_bcsel(b, minified, minfilter, magfilter), 0);
+
+   /* The part of the footprint inside, per axis: fsat(min(c + kl,
+    * size + kr - c) * g) is the bilinear ramp with kl = kr = 0.5 and g = 1,
+    * and for point sampling a step with a large g, kl = 1 / g and kr = 0,
+    * which takes the texel at c = 0 and not the one at c = size. An axis
+    * without a border mode is inside.
+    */
+   nir_def *g = nir_bcsel(b,
+                          linear,
+                          nir_imm_float(b, 1.0f),
+                          nir_imm_float(b, 1048576.0f));
+   nir_def *kl = nir_bcsel(b,
+                           linear,
+                           nir_imm_float(b, 0.5f),
+                           nir_imm_float(b, 1.0f / 1048576.0f));
+   nir_def *kr =
+      nir_bcsel(b, linear, nir_imm_float(b, 0.5f), nir_imm_float(b, 0.0f));
+   nir_def *uv_k = nir_fadd(b, uv, kl);
+   nir_def *far_k = nir_fsub(b, nir_fadd(b, fsize, kr), uv);
+   nir_def *ramp = nir_fsat(b, nir_fmul(b, nir_fmin(b, uv_k, far_k), g));
+   nir_def *open = nir_vec2(b,
+                            nir_b2f32(b, nir_inot(b, border_u)),
+                            nir_b2f32(b, nir_inot(b, border_v)));
+   ramp = nir_fmax(b, ramp, open);
+   nir_def *cover =
+      nir_fmul(b, nir_channel(b, ramp, 0), nir_channel(b, ramp, 1));
+
+   if (texel->bit_size != 32)
+      cover = nir_f2fN(b, cover, texel->bit_size);
+
+   /* Exact at both ends: the texel where all of it is inside, the border
+    * colour where none is. A sample that kept its border modes has the
+    * table's colour in the part outside already.
+    */
+   nir_def *keep =
+      nir_bcsel(b, add, nir_imm_floatN_t(b, 1.0, texel->bit_size), cover);
+
+   nir_def *mixed =
+      nir_ffma(b,
+               texel,
+               keep,
+               nir_fmul(b, border, nir_fadd_imm(b, nir_fneg(b, cover), 1.0f)));
+
+   /* Wholly outside, the border colour whatever the texel at the edge: an
+    * infinity times 0 would give NaN.
+    */
+   return nir_bcsel(b,
+                    nir_iand(b, nir_feq_imm(b, cover, 0.0), nir_inot(b, add)),
+                    border,
+                    mixed);
 }
 
 /**
@@ -497,6 +907,21 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       BITSET_CLEAR(tex_src_set, nir_tex_src_backend2);
    }
 
+   /* A fetch from level 0 goes through the point sampler that clamps the LOD
+    * to 0, without an LOD of its own: the TPU takes longer over a sample with
+    * a per-pixel LOD.
+    */
+   if (tex->op == nir_texop_txf && tex->sampler_dim != GLSL_SAMPLER_DIM_BUF &&
+       BITSET_TEST(tex_src_set, nir_tex_src_lod) &&
+       nir_src_is_zero(nir_src_for_ssa(tex_srcs[nir_tex_src_lod]))) {
+      smp_desc_set = PCO_POINT_SAMPLER;
+      smp_binding = PCO_POINT_SAMPLER;
+      smp_elem = nir_imm_int(b, PCO_POINT_SAMPLER_LOD0);
+      BITSET_CLEAR(tex_src_set, nir_tex_src_lod);
+
+      data->common.uses.point_sampler = true;
+   }
+
    nir_def *tex_state = nir_load_tex_state_pco(b,
                                                ROGUE_NUM_TEXSTATE_DWORDS,
                                                tex_elem,
@@ -526,6 +951,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    bool is_cube_array = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
                         tex->is_array;
    bool is_2d_view_of_3d = false;
+   bool index_lookup = false;
 
    /* Special case, override buffers to be 2D. */
    if ((tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms) &&
@@ -538,7 +964,13 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
          nir_vec2(b,
                   nir_umod_imm(b, tex_srcs[nir_tex_src_coord], 8192),
                   nir_udiv_imm(b, tex_srcs[nir_tex_src_coord], 8192));
-   } else if (data->common.image_2d_view_of_3d && tex->op != nir_texop_lod &&
+
+      /* Without extended integer lookup, buffer views are set up for index
+       * lookup, which takes integer coordinates.
+       */
+      index_lookup = !PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup);
+   } else if (data->common.sampler_2d_view_of_3d &&
+              tex->op != nir_texop_lod &&
               tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array) {
       tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
       params.sampler_dim = tex->sampler_dim;
@@ -624,9 +1056,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                   &int_array_index);
 
    bool use_int_coords = !tex_src_is_float(tex, nir_tex_src_coord) &&
-                         hw_int_support;
+                         (hw_int_support || index_lookup);
 
-   params.int_mode = use_int_coords,
+   params.int_mode = use_int_coords && hw_int_support;
 
    assert(BITSET_TEST(tex_src_set, nir_tex_src_coord));
    if (BITSET_TEST(tex_src_set, nir_tex_src_coord)) {
@@ -714,42 +1146,162 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    assert(BITSET_IS_EMPTY(tex_src_set));
 
-   nir_def *result;
-   nir_intrinsic_instr *smp;
-   switch (tex->op) {
-   case nir_texop_lod:
-      params.sample_coeffs = true;
-      smp = pco_emit_nir_smp(b, &params);
-      result =
-         lower_tex_query_lod(b, float_coords, &smp->def, &params, data, ctx);
-      break;
+   /* These cores mirror an axis of a size that is not a power of two before
+    * they add a texel offset, and clamp the sum. A texture of one level takes
+    * the offset in its coordinates instead, as gathers do (below); with more
+    * levels the offset is in texels of the level sampled, so it is turned
+    * around in mirrored periods, where it would go the other way, and only
+    * within the offset of a period's edge the texels clamp where they should
+    * mirror.
+    */
+   if (!PVR_HAS_FEATURE(dev_info, tpu_image_state_v2) && params.offset &&
+       (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
+        tex->op == nir_texop_txl || tex->op == nir_texop_txd) &&
+       (tex->sampler_dim == GLSL_SAMPLER_DIM_2D || is_2d_view_of_3d)) {
+      nir_def *xy = nir_trim_vector(b, float_coords, 2);
+      nir_def *offset = nir_trim_vector(b, params.offset, 2);
+      nir_def *size = nir_channels(b,
+                                   tex_meta,
+                                   BITFIELD_RANGE(PCO_IMAGE_META_SIZE_X, 2));
+      nir_def *one_level =
+         nir_ieq_imm(b, nir_channel(b, tex_meta, PCO_IMAGE_META_LEVELS), 1);
 
-   case nir_texop_txf:
-   case nir_texop_txf_ms:
-      params.nncoords = !use_int_coords;
-      FALLTHROUGH;
+      /* The offset in projected coordinates. */
+      nir_def *shift = nir_fdiv(b,
+                                nir_i2f32(b, offset),
+                                nir_u2f32(b, nir_trim_vector(b, size, 2)));
+      if (proj)
+         shift = nir_fmul(b, shift, proj);
 
-   case nir_texop_tex:
-   case nir_texop_txb:
-   case nir_texop_txd:
-   case nir_texop_txl:
-      params.sample_components = tex->def.num_components;
-      smp = pco_emit_nir_smp(b, &params);
-      result = &smp->def;
-      break;
+      nir_def *mirrored =
+         usclib_tex_flip_npot_mirrored(b,
+                                       tex_state,
+                                       smp_state,
+                                       proj ? nir_fdiv(b, xy, proj) : xy);
+      nir_def *turned =
+         nir_vec2(b,
+                  nir_bcsel(b,
+                            nir_test_mask(b, mirrored, 1),
+                            nir_ineg(b, nir_channel(b, offset, 0)),
+                            nir_channel(b, offset, 0)),
+                  nir_bcsel(b,
+                            nir_test_mask(b, mirrored, 2),
+                            nir_ineg(b, nir_channel(b, offset, 1)),
+                            nir_channel(b, offset, 1)));
 
-   case nir_texop_tg4:
-      params.sample_raw = true;
-      params.sample_components = tex->component + 1;
-      smp = pco_emit_nir_smp(b, &params);
-      result = lower_tex_gather(b, tex, &smp->def);
-      break;
+      xy = nir_bcsel(b, one_level, nir_fadd(b, xy, shift), xy);
+      offset = nir_bcsel(b, one_level, nir_imm_ivec2(b, 0, 0), turned);
 
-   default:
-      UNREACHABLE("");
+      float_coords =
+         nir_vector_insert_imm(b, float_coords, nir_channel(b, xy, 0), 0);
+      float_coords =
+         nir_vector_insert_imm(b, float_coords, nir_channel(b, xy, 1), 1);
+      params.coords = float_coords;
+      params.offset =
+         nir_pad_vector_imm_int(b, offset, 0, params.offset->num_components);
+      data->common.uses.usclib = true;
    }
 
-   nir_intrinsic_set_access(smp, (enum gl_access_qualifier)tex->backend_flags);
+   nir_def *result;
+   if (tex->op == nir_texop_lod) {
+      params.sample_coeffs = true;
+      nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
+      nir_intrinsic_set_access(smp,
+                               (enum gl_access_qualifier)tex->backend_flags);
+      result =
+         lower_tex_query_lod(b, float_coords, &smp->def, &params, data, ctx);
+   } else if (tex_may_sample_fbc(tex, dev_info, is_2d_view_of_3d) &&
+              !data->common.fbc_border && !PCO_DEBUG(FBC_BORDER) &&
+              (smp_desc_set != tex_desc_set || smp_binding != tex_binding)) {
+      /* The driver writes combined image samplers of compressed images with
+       * their border modes clamped to the edge; a separate sampler meets the
+       * image only here. These are descriptor words alone, which the
+       * preamble computes where the descriptors' indices are constant.
+       */
+      params.smp_state = fbc_border_to_edge(b, tex_state, smp_state);
+      result = emit_tex_sample(b,
+                               tex,
+                               params,
+                               float_coords,
+                               tex_meta,
+                               use_int_coords,
+                               is_2d_view_of_3d,
+                               data,
+                               dev_info);
+   } else if (tex_may_sample_fbc(tex, dev_info, is_2d_view_of_3d) &&
+              (data->common.fbc_border || PCO_DEBUG(FBC_BORDER))) {
+      /* Texel fetches take no border colour of their own sampler. */
+      const bool combined = smp_desc_set == tex_desc_set &&
+                            smp_binding == tex_binding &&
+                            tex->op != nir_texop_txf;
+
+      if (combined) {
+         /* The driver wrote the sampler words of a compressed image with
+          * its border modes clamped to the edge, and in the meta words the
+          * bits it changed and the border colour as the view reads it; of an
+          * image whose border colour the table holds roughly, the border
+          * mode bits and the colour's error.
+          */
+         nir_def *meta =
+            nir_load_smp_meta_pco(b,
+                                  3,
+                                  smp_elem,
+                                  .desc_set = smp_desc_set,
+                                  .binding = smp_binding,
+                                  .component = PCO_SAMPLER_META_FBC_BORDER);
+         nir_def *axes =
+            nir_iand_imm(b,
+                         nir_channel(b, meta, 0),
+                         SMP_STATE_DW1_BORDER_U | SMP_STATE_DW1_BORDER_V);
+         nir_def *add = nir_test_mask(b,
+                                      nir_channel(b, meta, 0),
+                                      PCO_SAMPLER_FBC_BORDER_ADD);
+
+         /* Without a branch: the variant is for draws pairing compressed
+          * images with border samplers, and inside a branch the helper
+          * invocations of a quad would not run, whose coordinates the
+          * derivatives need. Elsewhere the part outside is 0.
+          */
+         result = lower_tex_fbc_border(b,
+                                       tex,
+                                       &params,
+                                       axes,
+                                       add,
+                                       smp_state,
+                                       nir_channel(b, meta, 1),
+                                       nir_channel(b, meta, 2),
+                                       float_coords,
+                                       tex_meta,
+                                       use_int_coords,
+                                       data,
+                                       dev_info);
+      } else {
+         /* A separate sampler meets the image only here, so there is no
+          * border colour for its view: clamped to the edge, as outside the
+          * variant.
+          */
+         params.smp_state = fbc_border_to_edge(b, tex_state, smp_state);
+         result = emit_tex_sample(b,
+                                  tex,
+                                  params,
+                                  float_coords,
+                                  tex_meta,
+                                  use_int_coords,
+                                  is_2d_view_of_3d,
+                                  data,
+                                  dev_info);
+      }
+   } else {
+      result = emit_tex_sample(b,
+                               tex,
+                               params,
+                               float_coords,
+                               tex_meta,
+                               use_int_coords,
+                               is_2d_view_of_3d,
+                               data,
+                               dev_info);
+   }
 
    if (tex->is_shadow) {
       nir_def *compare_op =
@@ -1056,6 +1608,37 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          const struct util_format_description *desc =
             util_format_description(format);
 
+         /* The texture unit keeps the low bits of an integer that does not
+          * fit the channel; clamp it to the channel's range, as the
+          * conversion of an integer to a narrower one does.
+          */
+         if (util_format_is_pure_integer(format) &&
+             util_format_get_max_channel_size(format) < 32) {
+            const bool is_uint = util_format_is_pure_uint(format);
+            nir_def *comps[4];
+
+            for (unsigned c = 0; c < 4; c++) {
+               const unsigned size =
+                  c < desc->nr_channels ? desc->channel[c].size : 32;
+               comps[c] = nir_channel(b, write_data, c);
+
+               if (size >= 32)
+                  continue;
+
+               if (is_uint) {
+                  comps[c] =
+                     nir_umin(b, comps[c], nir_imm_int(b, u_uintN_max(size)));
+               } else {
+                  comps[c] = nir_imax(
+                     b,
+                     nir_imin(b, comps[c], nir_imm_int(b, u_intN_max(size))),
+                     nir_imm_int(b, u_intN_min(size)));
+               }
+            }
+
+            write_data = nir_vec(b, comps, 4);
+         }
+
          enum pipe_format data_format =
             nir_type_to_pipe_format(type, desc->nr_channels);
 
@@ -1104,12 +1687,74 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                                    .binding = binding);
 
          nir_def *pck_info = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
+
+         /* Integers clamped to the range of channels of fewer than 32 bits,
+          * which the texture unit would keep the low bits of.
+          */
+         if (nir_alu_type_get_base_type(type) == nir_type_int ||
+             nir_alu_type_get_base_type(type) == nir_type_uint) {
+            const bool is_sint =
+               nir_alu_type_get_base_type(type) == nir_type_int;
+            nir_def *int_clamp =
+               nir_ubitfield_extract_imm(b,
+                                         pck_info,
+                                         PVR_PCK_INFO_INT_CLAMP_OFFSET,
+                                         PVR_PCK_INFO_INT_CLAMP_LENGTH);
+            nir_def *clamped;
+
+            nir_push_if(b, nir_ine_imm(b, int_clamp, 0));
+            {
+               nir_def *comps[4];
+
+               for (unsigned c = 0; c < 4; c++) {
+                  nir_def *size =
+                     nir_ubitfield_extract_imm(b,
+                                               pck_info,
+                                               PVR_PCK_INFO_INT_SIZE_OFFSET(c),
+                                               PVR_PCK_INFO_INT_SIZE_LENGTH);
+                  nir_def *value = nir_channel(b, write_data, c);
+                  nir_def *has_size = nir_ine_imm(b, size, 0);
+
+                  if (is_sint) {
+                     /* (1 << (size - 1)) - 1 and its negation minus 1. */
+                     nir_def *max = nir_iadd_imm(
+                        b,
+                        nir_ishl(b, nir_imm_int(b, 1), nir_iadd_imm(b, size, -1)),
+                        -1);
+                     nir_def *min = nir_isub(b, nir_ineg(b, max), nir_imm_int(b, 1));
+                     value = nir_bcsel(b,
+                                       has_size,
+                                       nir_imax(b, nir_imin(b, value, max), min),
+                                       value);
+                  } else {
+                     nir_def *max =
+                        nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), size), -1);
+                     value =
+                        nir_bcsel(b, has_size, nir_umin(b, value, max), value);
+                  }
+
+                  comps[c] = value;
+               }
+
+               clamped = nir_vec(b, comps, 4);
+            }
+            nir_pop_if(b, NULL);
+            write_data = nir_if_phi(b, clamped, write_data);
+         }
+
          nir_def *pck_format =
             nir_ubitfield_extract_imm(b,
                                       pck_info,
                                       PVR_PCK_INFO_FORMAT_OFFSET,
                                       PVR_PCK_INFO_FORMAT_LENGTH);
          nir_def *pck_skip = nir_ieq_imm(b, pck_format, PVR_PCK_FORMAT_INVALID);
+         nir_def *pck_swap_rb =
+            nir_ubitfield_extract_imm(b, pck_info, PVR_PCK_INFO_SWAP_RB_OFFSET, 1);
+         pck_swap_rb = nir_ine_imm(b, pck_swap_rb, 0);
+         write_data = nir_bcsel(b,
+                                pck_swap_rb,
+                                nir_swizzle(b, write_data, (unsigned[]){ 2, 1, 0, 3 }, 4),
+                                write_data);
          nir_def *pck_split =
             nir_ubitfield_extract_imm(b, pck_info, PVR_PCK_INFO_SPLIT_OFFSET, 1);
          pck_split = nir_ine_imm(b, pck_split, 0);
@@ -1181,6 +1826,13 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
             nir_bcsel(b, pck_split, write_data_split, write_data_unsplit));
       }
    }
+
+   /* Without extended integer lookup, storage images and texel buffers are
+    * set up for index lookup, which takes integer coordinates; input
+    * attachments are not.
+    */
+   bool index_lookup =
+      !ia && !PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup);
 
    if (ia) {
       assert(!is_array);
@@ -1387,8 +2039,27 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                                .desc_set = smp_desc,
                                                .binding = smp_desc);
 
+   /* Without enhanced border colours, the TPU writes a texel stored out of
+    * bounds into the border colour table, where the application's samplers
+    * then read it; such stores are dropped instead.
+    */
+   bool bounds_check = intr->intrinsic == nir_intrinsic_image_deref_store &&
+                       !PVR_HAS_FEATURE(dev_info, tpu_border_colour_enhanced);
+   nir_def *buf_index = NULL;
+
    /* Special case, override buffers to be 2D. */
    if (image_dim == GLSL_SAMPLER_DIM_BUF) {
+      nir_def *tex_meta = nir_load_tex_meta_pco(b,
+                                                PCO_IMAGE_META_COUNT,
+                                                elem,
+                                                .desc_set = desc_set,
+                                                .binding = binding);
+
+      buf_index = coords;
+      coords = nir_iadd(b,
+                        coords,
+                        nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_OFFSET));
+
       image_dim = GLSL_SAMPLER_DIM_2D;
       coords = nir_vec2(b,
                         nir_umod_imm(b, coords, 8192),
@@ -1483,8 +2154,8 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       .sampler_dim = image_dim,
 
-      .nncoords = !hw_int_support,
-      .coords = hw_int_support ? int_coords : float_coords,
+      .nncoords = !hw_int_support && !index_lookup,
+      .coords = hw_int_support || index_lookup ? int_coords : float_coords,
 
       .ms_index = sample_index,
 
@@ -1532,9 +2203,48 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       }
    }
 
+   nir_def *in_bounds = NULL;
+   if (bounds_check) {
+      if (buf_index) {
+         nir_def *tex_meta = nir_load_tex_meta_pco(b,
+                                                   PCO_IMAGE_META_COUNT,
+                                                   elem,
+                                                   .desc_set = desc_set,
+                                                   .binding = binding);
+         nir_def *buf_elems =
+            nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
+
+         in_bounds = nir_ult(b, buf_index, buf_elems);
+      } else {
+         nir_def *size = usclib_tex_state_size(b,
+                                               tex_state,
+                                               nir_imm_int(b, num_coord_comps),
+                                               nir_imm_int(b, image_dim),
+                                               nir_imm_bool(b, false),
+                                               nir_imm_bool(b, true),
+                                               lod);
+         size = nir_trim_vector(b, size, num_coord_comps);
+         in_bounds = nir_ball(b, nir_ult(b, int_coords, size));
+
+         if (is_array) {
+            nir_def *array_max = usclib_tex_state_array_max(b, tex_state);
+            in_bounds = nir_iand(b,
+                                 in_bounds,
+                                 nir_uge(b, array_max, int_array_index));
+         }
+
+         data->common.uses.usclib = true;
+      }
+
+      nir_push_if(b, in_bounds);
+   }
+
    nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
 
    nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));
+
+   if (in_bounds)
+      nir_pop_if(b, NULL);
 
    if (is_load) {
       nir_def_rewrite_uses(&intr->def, &smp->def);
@@ -1557,4 +2267,360 @@ bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx)
                                      lower_image,
                                      nir_metadata_none,
                                      &state);
+}
+
+/**
+ * \brief Lowers a texel fetch so that it returns zero out of bounds.
+ *
+ * \param[in] b NIR builder.
+ * \param[in] tex NIR texture instruction.
+ * \param[in] cb_data User callback data.
+ * \return True if progress was made.
+ */
+static bool lower_robust_txf(nir_builder *b, nir_tex_instr *tex, void *cb_data)
+{
+   if (tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms)
+      return false;
+
+   /* Texel buffers are for robust buffer access. */
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *coord = nir_get_tex_src(tex, nir_tex_src_coord);
+   nir_def *offset = nir_get_tex_src(tex, nir_tex_src_offset);
+   if (offset) {
+      offset = nir_pad_vector_imm_int(b, offset, 0, coord->num_components);
+      coord = nir_iadd(b, coord, offset);
+   }
+
+   nir_def *lod = nir_get_tex_src(tex, nir_tex_src_lod);
+   if (!lod)
+      lod = nir_imm_int(b, 0);
+
+   /* The size of the level fetched from, layers included. */
+   nir_def *size = nir_build_texture_query(b,
+                                           tex,
+                                           nir_texop_txs,
+                                           tex->coord_components,
+                                           nir_type_int32,
+                                           false,
+                                           true);
+   nir_tex_instr *txs = nir_def_as_tex(size);
+   nir_src_rewrite(&txs->src[nir_tex_instr_src_index(txs, nir_tex_src_lod)].src,
+                   lod);
+
+   nir_def *in_bounds = nir_ball(b, nir_ult(b, coord, size));
+
+   if (tex->op == nir_texop_txf_ms) {
+      nir_def *samples = nir_build_texture_query(b,
+                                                 tex,
+                                                 nir_texop_texture_samples,
+                                                 1,
+                                                 nir_type_int32,
+                                                 false,
+                                                 false);
+      nir_def *sample = nir_get_tex_src(tex, nir_tex_src_ms_index);
+      in_bounds = nir_iand(b, in_bounds, nir_ult(b, sample, samples));
+   } else {
+      nir_def *levels = nir_build_texture_query(b,
+                                                tex,
+                                                nir_texop_query_levels,
+                                                1,
+                                                nir_type_int32,
+                                                false,
+                                                false);
+      in_bounds = nir_iand(b, in_bounds, nir_ult(b, lod, levels));
+   }
+
+   nir_def *zero = nir_imm_zero(b, tex->def.num_components, tex->def.bit_size);
+
+   nir_push_if(b, in_bounds);
+   nir_instr_remove(&tex->instr);
+   nir_builder_instr_insert(b, &tex->instr);
+   nir_pop_if(b, NULL);
+
+   nir_def *phi = nir_if_phi(b, &tex->def, zero);
+
+   /* The uses of the fetch take the phi, which itself keeps the fetch. */
+   nir_def_rewrite_uses(&tex->def, phi);
+   nir_phi_src *phi_src =
+      nir_phi_get_src_from_block(nir_def_as_phi(phi), tex->instr.block);
+   nir_src_rewrite(&phi_src->src, &tex->def);
+
+   return true;
+}
+
+/**
+ * \brief Returns what robustImageAccess2 reads out of bounds: zeros, with ones
+ * for the components that the format lacks, which the texture state's swizzle
+ * gives a constant one.
+ *
+ * \param[in] b NIR builder.
+ * \param[in,out] data Shader data.
+ * \param[in] tex_state Texture state words.
+ * \param[in] def The read's result.
+ * \param[in] type The read's result type.
+ * \return The value read out of bounds.
+ */
+static nir_def *format_zeros(nir_builder *b,
+                             pco_data *data,
+                             nir_def *tex_state,
+                             nir_def *def,
+                             nir_alu_type type)
+{
+   data->common.uses.usclib = true;
+   nir_def *ones = usclib_tex_state_swizzle_ones(b, tex_state);
+
+   nir_def *one = nir_alu_type_get_base_type(type) == nir_type_float
+                     ? nir_imm_floatN_t(b, 1.0, def->bit_size)
+                     : nir_imm_intN_t(b, 1, def->bit_size);
+   nir_def *zero = nir_imm_zero(b, 1, def->bit_size);
+
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < def->num_components; c++)
+      comps[c] = nir_bcsel(b, nir_ine_imm(b, nir_channel(b, ones, c), 0), one, zero);
+
+   return nir_vec(b, comps, def->num_components);
+}
+
+/**
+ * \brief Bounds checks an image load without a format as robustImageAccess2
+ * asks: out of bounds it reads zeros, with ones for the components that the
+ * image's format lacks.
+ *
+ * Which those are is known only from the descriptor: the texture state's
+ * swizzle gives them a constant one.
+ *
+ * \param[in] b NIR builder.
+ * \param[in] intr NIR intrinsic instruction.
+ * \param[in] cb_data User callback data.
+ * \return True if progress was made.
+ */
+static bool
+lower_robust_image_load2(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+{
+   pco_data *data = cb_data;
+
+   if (intr->intrinsic != nir_intrinsic_image_deref_load ||
+       nir_intrinsic_format(intr) != PIPE_FORMAT_NONE) {
+      return false;
+   }
+
+   enum glsl_sampler_dim image_dim = nir_intrinsic_image_dim(intr);
+   bool is_array = nir_intrinsic_image_array(intr);
+
+   /* Input attachments are always in bounds, and storage images are not
+    * multisampled.
+    */
+   if (image_dim == GLSL_SAMPLER_DIM_SUBPASS ||
+       image_dim == GLSL_SAMPLER_DIM_SUBPASS_MS ||
+       image_dim == GLSL_SAMPLER_DIM_MS) {
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *index = intr->src[0].ssa;
+   unsigned desc_set = nir_scalar_as_uint(nir_scalar_resolved(index, 0));
+   unsigned binding = nir_scalar_as_uint(nir_scalar_resolved(index, 1));
+   nir_def *elem = nir_channel(b, index, 2);
+
+   /* The size of a cube is that of a face; the coordinates count faces. */
+   unsigned num_coords = nir_image_intrinsic_coord_components(intr);
+   unsigned size_comps = num_coords;
+   if (image_dim == GLSL_SAMPLER_DIM_CUBE && !is_array)
+      --size_comps;
+
+   nir_def *size = nir_image_deref_size(b,
+                                        size_comps,
+                                        32,
+                                        index,
+                                        nir_imm_int(b, 0),
+                                        .image_dim = image_dim,
+                                        .image_array = is_array);
+
+   if (image_dim == GLSL_SAMPLER_DIM_CUBE) {
+      nir_def *faces = is_array ? nir_imul_imm(b, nir_channel(b, size, 2), 6)
+                                : nir_imm_int(b, 6);
+      size = nir_vec3(b, nir_channel(b, size, 0), nir_channel(b, size, 1), faces);
+   }
+
+   nir_def *coords = nir_trim_vector(b, intr->src[1].ssa, num_coords);
+   nir_def *in_bounds = nir_ball(b, nir_ult(b, coords, size));
+
+   nir_def *tex_state = nir_load_tex_state_pco(b,
+                                               ROGUE_NUM_TEXSTATE_DWORDS,
+                                               elem,
+                                               .desc_set = desc_set,
+                                               .binding = binding);
+   nir_def *oob_value = format_zeros(b,
+                                     data,
+                                     tex_state,
+                                     &intr->def,
+                                     nir_intrinsic_dest_type(intr));
+
+   nir_push_if(b, in_bounds);
+   nir_instr_remove(&intr->instr);
+   nir_builder_instr_insert(b, &intr->instr);
+   nir_pop_if(b, NULL);
+
+   nir_def *phi = nir_if_phi(b, &intr->def, oob_value);
+
+   /* The uses of the load take the phi, which itself keeps the load. */
+   nir_def_rewrite_uses(&intr->def, phi);
+   nir_phi_src *phi_src =
+      nir_phi_get_src_from_block(nir_def_as_phi(phi), intr->instr.block);
+   nir_src_rewrite(&phi_src->src, &intr->def);
+
+   return true;
+}
+
+/**
+ * \brief Lowers image loads without a format for robustImageAccess2.
+ *
+ * \param[in,out] shader NIR shader.
+ * \param[in,out] data Shader data.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_lower_robust_image_loads2(nir_shader *shader, pco_data *data)
+{
+   return nir_shader_intrinsics_pass(shader,
+                                     lower_robust_image_load2,
+                                     nir_metadata_none,
+                                     data);
+}
+
+/**
+ * \brief Bounds checks a texel fetch as robustImageAccess2 asks: out of bounds
+ * it reads zeros, with ones for the components that the format lacks.
+ *
+ * \param[in] b NIR builder.
+ * \param[in] tex NIR texture instruction.
+ * \param[in] cb_data User callback data.
+ * \return True if progress was made.
+ */
+static bool lower_robust_txf2(nir_builder *b, nir_tex_instr *tex, void *cb_data)
+{
+   pco_data *data = cb_data;
+
+   if (tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms)
+      return false;
+
+   /* Texel buffers are for robust buffer access. */
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+      return false;
+
+   unsigned desc_set;
+   unsigned binding;
+   pco_unpack_desc(tex->texture_index, &desc_set, &binding);
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *elem = nir_get_tex_src(tex, nir_tex_src_backend1);
+   if (!elem)
+      elem = nir_imm_int(b, 0);
+
+   nir_def *tex_state = nir_load_tex_state_pco(b,
+                                               ROGUE_NUM_TEXSTATE_DWORDS,
+                                               elem,
+                                               .desc_set = desc_set,
+                                               .binding = binding);
+   nir_def *tex_meta = nir_load_tex_meta_pco(b,
+                                             PCO_IMAGE_META_COUNT,
+                                             elem,
+                                             .desc_set = desc_set,
+                                             .binding = binding);
+
+   nir_def *coord = nir_get_tex_src(tex, nir_tex_src_coord);
+   nir_def *offset = nir_get_tex_src(tex, nir_tex_src_offset);
+   if (offset) {
+      offset = nir_pad_vector_imm_int(b, offset, 0, coord->num_components);
+      coord = nir_iadd(b, coord, offset);
+   }
+
+   nir_def *lod = nir_get_tex_src(tex, nir_tex_src_lod);
+   if (!lod)
+      lod = nir_imm_int(b, 0);
+
+   /* The size of the level fetched from, as lower_tex_query_basic() gives it:
+    * the layers of arrays are not minified.
+    */
+   unsigned num_comps = tex->coord_components;
+   nir_def *size[3];
+   for (unsigned c = 0; c < num_comps; ++c) {
+      bool is_layer = tex->is_array && c == num_comps - 1;
+      size[c] =
+         nir_channel(b,
+                     tex_meta,
+                     is_layer ? PCO_IMAGE_META_SIZE_Z : PCO_IMAGE_META_SIZE_X + c);
+
+      if (!is_layer) {
+         size[c] = nir_umax(b,
+                            nir_ushr(b, size[c], lod),
+                            nir_umin_imm(b, size[c], 1));
+      }
+   }
+
+   nir_def *in_bounds =
+      nir_ball(b, nir_ult(b, coord, nir_vec(b, size, num_comps)));
+
+   if (tex->op == nir_texop_txf_ms) {
+      data->common.uses.usclib = true;
+      nir_def *samples = usclib_tex_state_samples(b, tex_state);
+      nir_def *sample = nir_get_tex_src(tex, nir_tex_src_ms_index);
+      in_bounds = nir_iand(b, in_bounds, nir_ult(b, sample, samples));
+   } else {
+      nir_def *levels = nir_channel(b, tex_meta, PCO_IMAGE_META_LEVELS);
+      in_bounds = nir_iand(b, in_bounds, nir_ult(b, lod, levels));
+   }
+
+   nir_def *oob_value =
+      format_zeros(b, data, tex_state, &tex->def, tex->dest_type);
+
+   nir_push_if(b, in_bounds);
+   nir_instr_remove(&tex->instr);
+   nir_builder_instr_insert(b, &tex->instr);
+   nir_pop_if(b, NULL);
+
+   nir_def *phi = nir_if_phi(b, &tex->def, oob_value);
+
+   /* The uses of the fetch take the phi, which itself keeps the fetch. */
+   nir_def_rewrite_uses(&tex->def, phi);
+   nir_phi_src *phi_src =
+      nir_phi_get_src_from_block(nir_def_as_phi(phi), tex->instr.block);
+   nir_src_rewrite(&phi_src->src, &tex->def);
+
+   return true;
+}
+
+/**
+ * \brief Lowers texel fetches for robustImageAccess2.
+ *
+ * \param[in,out] shader NIR shader.
+ * \param[in,out] data Shader data.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_lower_robust_txf2(nir_shader *shader, pco_data *data)
+{
+   return nir_shader_tex_pass(shader,
+                              lower_robust_txf2,
+                              nir_metadata_none,
+                              data);
+}
+
+/**
+ * \brief Lowers texel fetches for robust image access: out of bounds of the
+ * image, its levels, layers and samples they return zero.
+ *
+ * \param[in,out] shader NIR shader.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_lower_robust_txf(nir_shader *shader)
+{
+   return nir_shader_tex_pass(shader,
+                              lower_robust_txf,
+                              nir_metadata_none,
+                              NULL);
 }

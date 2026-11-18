@@ -104,6 +104,15 @@ struct pvr_renderpass_hwsetup_subpass {
 
    struct pvr_load_op *load_op;
 
+   /* Colour attachments (bits by colour index) first used in the render in
+    * this subpass and initialized here, not by the render, that may be
+    * compressed images. Where the render area covers 8x8 tiles of one only in
+    * part, fbc_load_op loads them and their clears are drawn over the render
+    * area, as the PBE writes compressed images in whole tiles.
+    */
+   uint32_t fbc_init_mask;
+   struct pvr_load_op *fbc_load_op;
+
    struct {
       enum pvr_renderpass_hwsetup_input_access type;
       uint32_t on_chip_rt;
@@ -163,6 +172,14 @@ struct pvr_renderpass_hwsetup_render {
    /* Operation on the on-chip stencil at the start of the render. */
    VkAttachmentLoadOp stencil_init;
 
+   /* With multiview, the views that use the depth/stencil attachment for the
+    * first time in this render, which loads it for its other views: these do
+    * not load the depth or the stencil, and start it as the attachment's load
+    * op says, from the clear value or undefined.
+    */
+   uint32_t depth_noload_view_mask;
+   uint32_t stencil_noload_view_mask;
+
    /* Count of operations on on-chip color storage at the start of the render.
     */
    uint32_t color_init_count;
@@ -189,14 +206,27 @@ struct pvr_renderpass_hwsetup_render {
    /* true if this HW render has lasting effects on its attachments. */
    bool has_side_effects;
 
-   bool requires_frag_pr;
-
    bool multiview_enabled;
 
    /* View mask for multiview. */
    uint32_t view_mask;
 
    struct pvr_load_op_state *load_op_state;
+
+   /* load_op_state with the colour attachments of a format that can be
+    * compressed loaded where it clears them or leaves them: for renders into
+    * compressed images whose render area does not cover whole 8x8 tiles. NULL
+    * where no attachment is of such a format and not loaded anyway.
+    */
+   struct pvr_load_op_state *fbc_load_op_state;
+
+   /* The render as a barrier inside it stores and loads it, for a render of
+    * several layers whose draws change between those with and without
+    * gl_Layer: the colour attachments of its subpass stored whole, without
+    * their resolves, and loaded back. Only for renders of one subpass, NULL
+    * otherwise.
+    */
+   struct pvr_renderpass_hwsetup_render *barrier_render;
 };
 
 struct pvr_renderpass_hw_map {

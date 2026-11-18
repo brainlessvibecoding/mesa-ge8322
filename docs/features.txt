@@ -523,7 +523,7 @@ Vulkan 1.3 -- all DONE: anv, hk, kk, lvp, nvk, panvk, radv, tu, vn, v3dv
 
 Vulkan 1.4 -- all DONE: anv, hk, lvp, nvk, panvk/v10+, radv/gfx8+, tu/a7xx+, vn
 
-  VK_KHR_dynamic_rendering_local_read                   DONE (anv, kk, lvp, nvk, panvk, radv, tu, vn)
+  VK_KHR_dynamic_rendering_local_read                   DONE (anv, kk, lvp, nvk, panvk, pvr, radv, tu, vn)
   VK_KHR_global_priority                                DONE (anv, kk, lvp, nvk, panvk, pvr, radv, tu, vn)
   VK_KHR_index_type_uint8                               DONE (anv, kk, lvp, nvk, panvk, pvr, radv/gfx8+, tu, v3dv, vn)
   VK_KHR_line_rasterization                             DONE (anv, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
@@ -691,7 +691,7 @@ Khronos extensions that are not part of any Vulkan version:
   VK_EXT_primitives_generated_query                     DONE (anv, hasvk, lvp, nvk, radv, tu, vn)
   VK_EXT_provoking_vertex                               DONE (anv, hasvk, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
   VK_EXT_queue_family_foreign                           DONE (anv, hasvk, hk, nvk, lvp, panvk, pvr, radv, tu, v3dv, vn)
-  VK_EXT_rasterization_order_attachment_access          DONE (lvp, panvk/v10+, tu, vn)
+  VK_EXT_rasterization_order_attachment_access          DONE (lvp, panvk/v10+, pvr, tu, vn)
   VK_EXT_rgba10x6_formats                               DONE (panvk/v11+, vn)
   VK_EXT_robustness2                                    DONE (anv, hasvk, hk, kk, lvp, nvk, panvk/v10+, pvr, radv, tu, v3dv, vn)
   VK_EXT_sample_locations                               DONE (anv, hasvk, hk, kk, lvp, nvk, radv, tu/a650+, vn)
@@ -740,7 +740,7 @@ Khronos extensions that are not part of any Vulkan version:
   VK_ANDROID_external_format_resolve                    DONE (anv, panvk/v10+)
   VK_ANDROID_external_memory_android_hardware_buffer    DONE (anv, hasvk, lvp, panvk, radv, tu, v3dv, vn)
   VK_ANDROID_native_buffer                              DONE (anv, hasvk, lvp, panvk, radv, tu, v3dv, vn)
-  VK_ARM_rasterization_order_attachment_access          DONE (lvp, panvk/v10+, tu, vn)
+  VK_ARM_rasterization_order_attachment_access          DONE (lvp, panvk/v10+, pvr, tu, vn)
   VK_ARM_scheduling_controls                            DONE (panvk)
   VK_ARM_shader_core_builtins                           DONE (panvk)
   VK_ARM_shader_core_properties                         DONE (panvk)

@@ -31,11 +31,13 @@
 
 #include "drm-uapi/pvr_drm.h"
 #include "pvr_drm.h"
+#include "pvr_drm_bo.h"
 #include "pvr_drm_job_common.h"
 #include "pvr_drm_job_compute.h"
 #include "pvr_winsys.h"
 #include "pvr_winsys_helper.h"
 #include "util/macros.h"
+#include "util/u_atomic.h"
 #include "vk_alloc.h"
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
@@ -163,6 +165,9 @@ static uint32_t pvr_winsys_compute_flags_to_drm(
    if (ws_flags->use_single_core)
       flags |= DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_SINGLE_CORE;
 
+   if (ws_flags->texture_reads)
+      flags |= DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_TEXTURE_READS;
+
    return flags;
 }
 
@@ -192,6 +197,22 @@ VkResult pvr_drm_winsys_compute_submit(
       .jobs = DRM_PVR_OBJ_ARRAY(1, &job_args),
    };
 
+   struct drm_pvr_timestamp_cmd timestamp_cmd;
+
+   if (submit_info->flags.timestamp) {
+      assert(drm_ws->base.features.supports_timestamps);
+
+      timestamp_cmd = (struct drm_pvr_timestamp_cmd){
+         .handle = to_pvr_drm_winsys_bo(submit_info->timestamp.bo)->handle,
+         .offset = submit_info->timestamp.offset,
+         .available_offset = submit_info->timestamp.available_offset,
+      };
+
+      job_args.cmd_stream = (__u64)&timestamp_cmd;
+      job_args.cmd_stream_len = sizeof(timestamp_cmd);
+      job_args.flags = DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_TIMESTAMP;
+   }
+
    if (submit_info->wait) {
       struct vk_sync *sync = submit_info->wait;
 
@@ -214,10 +235,16 @@ VkResult pvr_drm_winsys_compute_submit(
       };
    }
 
+   const uint32_t ticket = p_atomic_inc_return(&ctx->ws->job_submit_tickets);
+
    /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
-   return pvr_ioctlf(drm_ws->base.render_fd,
-                     DRM_IOCTL_PVR_SUBMIT_JOBS,
-                     &args,
-                     VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                     "Failed to submit compute job");
+   VkResult result = pvr_ioctlf(drm_ws->base.render_fd,
+                                DRM_IOCTL_PVR_SUBMIT_JOBS,
+                                &args,
+                                VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                                "Failed to submit compute job");
+   if (result == VK_SUCCESS)
+      pvr_winsys_job_submitted(ctx->ws, ticket);
+
+   return result;
 }

@@ -114,6 +114,9 @@ struct pvr_load_op {
    struct pvr_pds_upload pds_tex_state_prog;
    uint32_t temps_count;
 
+   /* The programs belong to the device's load op cache. */
+   bool cached;
+
    union {
       const struct pvr_renderpass_hwsetup_render *hw_render;
       const struct pvr_render_subpass *subpass;
@@ -217,9 +220,18 @@ VkResult
 #   define pvr_arch_load_op_shader_generate \
       PVR_PER_ARCH(load_op_shader_generate)
 
-VkResult PVR_PER_ARCH(mrt_load_ops_setup)(struct pvr_cmd_buffer *cmd_buffer,
-                                          const VkAllocationCallbacks *alloc,
-                                          struct pvr_load_op_state **state);
+VkResult PVR_PER_ARCH(load_op_cache_init)(struct pvr_device *device);
+
+#   define pvr_arch_load_op_cache_init PVR_PER_ARCH(load_op_cache_init)
+
+void PVR_PER_ARCH(load_op_cache_finish)(struct pvr_device *device);
+
+#   define pvr_arch_load_op_cache_finish PVR_PER_ARCH(load_op_cache_finish)
+
+VkResult PVR_PER_ARCH(mrt_load_ops_setup)(
+   struct pvr_cmd_buffer *cmd_buffer,
+   const VkAllocationCallbacks *alloc,
+   struct pvr_renderpass_hwsetup_render *hw_render);
 
 #   define pvr_arch_mrt_load_ops_setup PVR_PER_ARCH(mrt_load_ops_setup)
 

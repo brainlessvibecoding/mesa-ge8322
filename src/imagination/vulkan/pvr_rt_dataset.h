@@ -11,6 +11,7 @@
 #include <stdbool.h>
 
 #include "util/bitscan.h"
+#include "util/simple_mtx.h"
 
 #include "pvr_framebuffer.h"
 #include "pvr_rogue_fw.h"
@@ -19,6 +20,7 @@
 struct pvr_bo;
 struct pvr_device;
 struct pvr_free_list;
+struct pvr_queue;
 struct pvr_winsys_rt_dataset;
 
 struct pvr_rt_dataset {
@@ -53,6 +55,13 @@ struct pvr_rt_dataset {
    bool need_frag;
 
    uint8_t rt_data_idx;
+
+   /* Held by the queue in submit_queue from the first geometry job of a
+    * render to the one with its fragment job, so that no job of another
+    * queue comes in between: render states of one size share datasets.
+    */
+   simple_mtx_t submit_mtx;
+   struct pvr_queue *submit_queue;
 
    struct {
       pvr_dev_addr_t mta_dev_addr;

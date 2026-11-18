@@ -10,6 +10,98 @@
 #include "compiler/nir/nir_builder.h"
 #include "pco_internal.h"
 
+/* Null combined image samplers hold a texture of one texel in the zero page,
+ * read through a swizzle of zeros, and a sampler that clamps to its edge, so
+ * 1D and 2D samples through them give zero as they are; the gathers of null
+ * textures and the samples and fetches of other kinds still need the check.
+ */
+static bool samples_null_texture_as_is(nir_tex_instr *tex)
+{
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+   case nir_texop_txd:
+      break;
+   default:
+      return false;
+   }
+
+   if (tex->is_shadow)
+      return false;
+
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
+       tex->sampler_dim != GLSL_SAMPLER_DIM_2D) {
+      return false;
+   }
+
+   return nir_get_tex_src(tex, nir_tex_src_texture_deref) ==
+          nir_get_tex_src(tex, nir_tex_src_sampler_deref);
+}
+
+/* Texel fetches from sampled images go through the point sampler, which
+ * clamps to a border, and those from combined image samplers through the
+ * sampler of the descriptor, which for a null one clamps to the edge. Either
+ * way a fetch from a null image of the dimensions the null texture stands in
+ * for reads its texel or the border, both zero.
+ */
+static bool fetches_null_texture_as_is(nir_tex_instr *tex)
+{
+   if (tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms)
+      return false;
+
+   switch (tex->sampler_dim) {
+   case GLSL_SAMPLER_DIM_1D:
+   case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_MS:
+      return true;
+
+   default:
+      return false;
+   }
+}
+
+/* Size and level queries of textures read them from the descriptor's metadata,
+ * which is zero in null descriptors, so they need no check.
+ */
+static bool queries_null_texture_as_is(nir_tex_instr *tex)
+{
+   return tex->op == nir_texop_txs || tex->op == nir_texop_query_levels;
+}
+
+/* Size, level and sample count queries read only the descriptor, which a null
+ * one has as well, so they take zero in place of their result instead of
+ * going into a branch.
+ */
+static bool is_query(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_tex) {
+      switch (nir_instr_as_tex(instr)->op) {
+      case nir_texop_txs:
+      case nir_texop_query_levels:
+      case nir_texop_texture_samples:
+         return true;
+
+      default:
+         return false;
+      }
+   }
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+      case nir_intrinsic_image_deref_size:
+      case nir_intrinsic_image_deref_levels:
+      case nir_intrinsic_image_deref_samples:
+         return true;
+
+      default:
+         return false;
+      }
+   }
+
+   return false;
+}
+
 static nir_def *get_is_null(nir_builder *b,
                             nir_instr *instr,
                             nir_def **def,
@@ -34,14 +126,16 @@ static nir_def *get_is_null(nir_builder *b,
          is_deref = true;
          break;
 
-      case nir_intrinsic_get_ubo_size:
+      /* A null uniform buffer descriptor points at the device's zero page,
+       * which covers the largest uniform buffer range
+       * (PVR_MAX_UNIFORM_BUFFER_RANGE), so its loads read zeros as they are.
+       */
       case nir_intrinsic_load_ubo:
-         if (!(options & pco_nir_lower_null_descriptor_ubo))
-            return NULL;
+         return NULL;
 
-         break;
-
-      case nir_intrinsic_get_ssbo_size:
+      /* A null storage buffer descriptor has a size of 0, which the check
+       * below tests; size queries read that 0 and need no check.
+       */
       case nir_intrinsic_load_ssbo:
       case nir_intrinsic_ssbo_atomic:
       case nir_intrinsic_ssbo_atomic_swap:
@@ -61,8 +155,10 @@ static nir_def *get_is_null(nir_builder *b,
       if (nir_intrinsic_infos[intr->intrinsic].has_dest)
          *def = &intr->def;
 
-      return nir_is_null_descriptor(b,
-                                    is_deref ? intr->src[0].ssa : index->ssa);
+      if (is_deref)
+         return nir_is_null_descriptor(b, intr->src[0].ssa);
+
+      return nir_ieq_imm(b, nir_get_ssbo_size(b, 32, index->ssa), 0);
    }
 
    if (instr->type == nir_instr_type_tex) {
@@ -71,8 +167,10 @@ static nir_def *get_is_null(nir_builder *b,
 
       nir_tex_instr *tex = nir_instr_as_tex(instr);
       nir_def *deref_def = nir_get_tex_src(tex, nir_tex_src_texture_deref);
-      if (!deref_def)
+      if (!deref_def || samples_null_texture_as_is(tex) ||
+          fetches_null_texture_as_is(tex) || queries_null_texture_as_is(tex)) {
          return NULL;
+      }
 
       *def = &tex->def;
       return nir_is_null_descriptor(b, deref_def);
@@ -91,6 +189,13 @@ static bool lower(nir_builder *b, nir_instr *instr, void *data)
 
    if (!is_null)
       return false;
+
+   if (is_query(instr)) {
+      b->cursor = nir_after_instr(instr);
+      nir_def *zero = nir_imm_zero(b, def->num_components, def->bit_size);
+      nir_def_rewrite_uses_after(def, nir_bcsel(b, is_null, zero, def));
+      return true;
+   }
 
    nir_def *zero = NULL;
    nir_if *nif = nir_push_if(b, nir_inot(b, is_null));

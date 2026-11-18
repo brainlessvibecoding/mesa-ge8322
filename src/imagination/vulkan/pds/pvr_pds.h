@@ -446,6 +446,12 @@ struct pvr_pds_vertex_shader_program {
 
    bool iterate_remap_id;
 
+   /* The view index the view's prologue wrote into
+    * PVR_VDM_PTEMP_VIEW_INDEX_OUT.
+    */
+   bool iterate_view_index;
+   uint32_t view_index_register;
+
    bool null_idx;
    uint32_t null_idx_value;
 
@@ -823,6 +829,40 @@ uint32_t *pvr_pds_generate_stream_out_terminate_program(
    enum pvr_pds_generate_mode gen_mode,
    const struct pvr_device_info *dev_info);
 
+/* Structure representing the PDS geometry shader program, run for each
+ * instance of a geometry shader task. Its input registers hold two values in
+ * IR0 and IR1 and the indices of the input primitive's vertices, a byte each,
+ * from IR2 on; it writes the dword offset of each vertex's outputs into the
+ * unified store, after IR0 and IR1 where they are asked for.
+ */
+struct pvr_pds_geometry_program {
+   /* --- Input to pvr_pds_generate_geometry_program --- */
+   uint32_t *data_segment;
+   struct pvr_pds_usc_task_control usc_task_control;
+
+   /* Vertices of an input primitive, 1 to 6. */
+   uint32_t num_vertices;
+   /* Size of the vertex shader's outputs, in dwords. */
+   uint32_t vertex_output_size;
+
+   bool iterate_ir0;
+   bool iterate_ir1;
+
+   /* Triangles of the other winding: vertices 1 and 2 swapped. */
+   bool swap_vertices_1_2;
+
+   /* --- Output from pvr_pds_generate_geometry_program --- */
+   uint32_t data_size;
+   uint32_t code_size;
+   uint32_t temps_used;
+};
+
+uint32_t *pvr_pds_generate_geometry_program(
+   struct pvr_pds_geometry_program *restrict program,
+   uint32_t *restrict buffer,
+   enum pvr_pds_generate_mode gen_mode,
+   const struct pvr_device_info *dev_info);
+
 /* Structure representing DrawIndirect PDS programs. */
 struct pvr_pds_drawindirect_program {
    /* --- Input to pvr_pds_drawindirect_program --- */
@@ -921,6 +961,8 @@ struct pvr_pds_descriptor_set {
 #define PVR_BUFFER_TYPE_SCRATCH_INFO (13)
 #define PVR_BUFFER_TYPE_SAMPLE_LOCATIONS (14)
 #define PVR_BUFFER_TYPE_GLOBAL_SHMEM (15)
+#define PVR_BUFFER_TYPE_POLY_PARAMS (16)
+#define PVR_BUFFER_TYPE_DEPTH_CLAMP (17)
 #define PVR_BUFFER_TYPE_INVALID (~0)
 
 struct pvr_pds_buffer {
@@ -940,19 +982,25 @@ struct pvr_pds_buffer {
    };
 };
 
-#define PVR_PDS_MAX_BUFFERS (24)
+/* The buffers of a vertex and a geometry shader: for each, the dynamic range of
+ * every set with dynamic buffers, its own buffers (pushed constants, its UBO
+ * ranges and the other ranges pvr_pds_descriptor_program_add_buffers() adds)
+ * and its compile-time constants. pvr_arch_pipeline.c checks the count.
+ */
+#define PVR_PDS_MAX_BUFFERS (68)
 
 /* Maximum memory allocation needed for const map entries in
  * pvr_pds_generate_descriptor_upload_program().
- * It must be >= 688 bytes. This size is calculated as the sum of:
+ * This size is calculated as the sum of:
  *
- *  1. Max. number of descriptor sets (8) * (
+ *  1. Max. number of descriptor set ranges, a static and a dynamic one for
+ *     each of the PVR_MAX_DESCRIPTOR_SETS sets * (
  *         size of descriptor entry
  *             (pvr_const_map_entry_descriptor_set) +
  *         size of Common Store burst entry
  *             (pvr_const_map_entry_literal32))
  *
- *  2. Max. number of PDS program buffers (24) * (
+ *  2. Max. number of PDS program buffers (PVR_PDS_MAX_BUFFERS) * (
  *         size of the largest buffer structure
  *             (pvr_const_map_entry_constant_buffer) +
  *         size of Common Store burst entry
@@ -961,8 +1009,9 @@ struct pvr_pds_buffer {
  *  3. Size of DOUTU entry (pvr_const_map_entry_doutu_address)
  */
 #define PVR_PDS_MAX_DESC_UPLOAD_BYTES                               \
-   (8 * (sizeof(struct pvr_const_map_entry_descriptor_set) +        \
-         sizeof(struct pvr_const_map_entry_literal32)) +            \
+   (2 * PVR_MAX_DESCRIPTOR_SETS *                                   \
+       (sizeof(struct pvr_const_map_entry_descriptor_set) +         \
+        sizeof(struct pvr_const_map_entry_literal32)) +             \
            PVR_PDS_MAX_BUFFERS *                                    \
               (sizeof(struct pvr_const_map_entry_constant_buffer) + \
                sizeof(struct pvr_const_map_entry_literal32)) +      \
@@ -971,7 +1020,8 @@ struct pvr_pds_buffer {
 struct pvr_pds_descriptor_program_input {
    /* User-specified descriptor sets. */
    unsigned int descriptor_set_count;
-   struct pvr_pds_descriptor_set descriptor_sets[8];
+   /* A static and a dynamic range for each set. */
+   struct pvr_pds_descriptor_set descriptor_sets[2 * PVR_MAX_DESCRIPTOR_SETS];
 
    /* "State" buffers, including:
     * compile-time constants
@@ -1063,6 +1113,7 @@ struct pvr_pds_vertex_primary_program_input {
 #define PVR_PDS_CONST_MAP_ENTRY_TYPE_BASE_WORKGROUP (14)
 #define PVR_PDS_CONST_MAP_ENTRY_TYPE_COND_RENDER (15)
 #define PVR_PDS_CONST_MAP_ENTRY_TYPE_VERTEX_ATTRIBUTE_STRIDE (16)
+#define PVR_PDS_CONST_MAP_ENTRY_TYPE_DRAW_INDEX (17)
 
 /* We pack all the following structs tightly into a buffer using += sizeof(x)
  * offsets, this can lead to data that is not native aligned. Supplying the
@@ -1100,15 +1151,18 @@ struct pvr_const_map_entry_descriptor_set {
    uint32_t offset_in_dwords;
 } PVR_PACKED;
 
+/* A uniform buffer range of the shader, buffer_id being its index; the
+ * address it is read from goes at const_offset, and the control word of its
+ * DMA at control_const_offset, with the size cut down to what the buffer view
+ * holds.
+ */
 struct pvr_const_map_entry_constant_buffer {
    uint8_t type;
    uint8_t const_offset;
 
    uint16_t buffer_id;
-   uint16_t desc_set;
-   uint16_t binding;
-   uint32_t offset;
-   uint32_t size_in_dwords;
+   uint8_t control_const_offset;
+   uint32_t control;
 } PVR_PACKED;
 
 struct pvr_const_map_entry_constant_buffer_zeroing {
@@ -1178,6 +1232,11 @@ struct pvr_const_map_entry_vertex_attribute_max_index {
 } PVR_PACKED;
 
 struct pvr_const_map_entry_base_instance {
+   uint8_t type;
+   uint8_t const_offset;
+} PVR_PACKED;
+
+struct pvr_const_map_entry_draw_index {
    uint8_t type;
    uint8_t const_offset;
 } PVR_PACKED;

@@ -24,10 +24,12 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "pvr_device_info.h"
+#include "common/pvr_iface.h"
 #include "pvr_pds.h"
 #include "pvr_rogue_pds_defs.h"
 #include "pvr_rogue_pds_disasm.h"
@@ -741,6 +743,7 @@ pvr_pds_vertex_shader(struct pvr_pds_vertex_shader_program *restrict program,
    uint32_t instance_id_control_word_const32 = 0;
    uint32_t instance_id_modifier_word_const32 = 0;
    uint32_t geometry_id_control_word_const64 = 0;
+   uint32_t view_index_control_word_const32 = 0;
    uint32_t empty_dma_control_constant64 = 0;
 
    bool any_instanced_stream =
@@ -799,7 +802,9 @@ pvr_pds_vertex_shader(struct pvr_pds_vertex_shader_program *restrict program,
       next_constant = 8;
 
    direct_writes_needed = program->iterate_instance_id ||
-                          program->iterate_vtx_id || program->iterate_remap_id;
+                          program->iterate_vtx_id ||
+                          program->iterate_remap_id ||
+                          program->iterate_view_index;
 
    if (!PVR_HAS_FEATURE(dev_info, pds_ddmadt)) {
       /* Evaluate what config of DDMAD should be used for each stream. */
@@ -949,6 +954,14 @@ pvr_pds_vertex_shader(struct pvr_pds_vertex_shader_program *restrict program,
             pvr_pds_get_bank_based_constants(program->num_streams,
                                              &next_constant,
                                              2,
+                                             &consts_size);
+      }
+
+      if (program->iterate_view_index) {
+         view_index_control_word_const32 =
+            pvr_pds_get_bank_based_constants(program->num_streams,
+                                             &next_constant,
+                                             1,
                                              &consts_size);
       }
    }
@@ -1615,8 +1628,10 @@ pvr_pds_vertex_shader(struct pvr_pds_vertex_shader_program *restrict program,
             false,
             dev_info);
 
-         if (!program->iterate_instance_id && !program->iterate_remap_id)
+         if (!program->iterate_instance_id && !program->iterate_remap_id &&
+             !program->iterate_view_index) {
             doutw |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_LAST_EN;
+         }
 
          pvr_pds_write_constant32(buffer,
                                   vertex_id_control_word_const32,
@@ -1643,7 +1658,7 @@ pvr_pds_vertex_shader(struct pvr_pds_vertex_shader_program *restrict program,
             true,
             dev_info);
 
-         if (!program->iterate_remap_id)
+         if (!program->iterate_remap_id && !program->iterate_view_index)
             doutw |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_LAST_EN;
 
          pvr_pds_write_constant32(buffer,
@@ -1666,10 +1681,12 @@ pvr_pds_vertex_shader(struct pvr_pds_vertex_shader_program *restrict program,
          uint32_t doutw = pvr_pds_encode_doutw_src1(
             0 /* vi0 */,
             PVR_PDS_DOUTW_LOWER32,
-            PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_DEST_UNIFIED_STORE |
-               PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_LAST_EN,
+            PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_DEST_UNIFIED_STORE,
             false,
             dev_info);
+
+         if (!program->iterate_view_index)
+            doutw |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_LAST_EN;
 
          pvr_pds_write_constant64(buffer,
                                   geometry_id_control_word_const64,
@@ -1683,6 +1700,33 @@ pvr_pds_vertex_shader(struct pvr_pds_vertex_shader_program *restrict program,
                                                           * Src1
                                                           */
             /* SRC0 */ input_register2 >> 1); /* DOUTW 64-bit Src0 */
+      }
+
+      code_size += 1;
+   }
+
+   /* Send the view index from its ptemp. */
+   if (program->iterate_view_index) {
+      if (gen_mode == PDS_GENERATE_DATA_SEGMENT) {
+         uint32_t doutw = pvr_pds_encode_doutw_src1(
+            program->view_index_register,
+            (PVR_VDM_PTEMP_VIEW_INDEX_OUT & 1) ? PVR_PDS_DOUTW_UPPER32
+                                               : PVR_PDS_DOUTW_LOWER32,
+            PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_DEST_UNIFIED_STORE |
+               PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_LAST_EN,
+            false,
+            dev_info);
+
+         pvr_pds_write_constant32(buffer,
+                                  view_index_control_word_const32,
+                                  doutw);
+      } else if (gen_mode == PDS_GENERATE_CODE_SEGMENT) {
+         *buffer++ = pvr_pds_encode_doutw64(
+            /* cc */ 0,
+            /* END */ 0,
+            /* SRC1 */ view_index_control_word_const32,
+            /* SRC0 */ PVR_ROGUE_PDSINST_REGS64_PTEMP64_LOWER +
+               (PVR_VDM_PTEMP_VIEW_INDEX_OUT >> 1));
       }
 
       code_size += 1;
@@ -4564,6 +4608,191 @@ uint32_t *pvr_pds_generate_stream_out_terminate_program(
    if (gen_mode == PDS_GENERATE_DATA_SEGMENT)
       return buffer + program->stream_out_terminate_pds_data_size;
    else if (gen_mode == PDS_GENERATE_CODE_SEGMENT)
+      return buffer;
+
+   return NULL;
+}
+
+/**
+ * Generates the PDS geometry shader program.
+ *
+ * For each vertex of the input primitive, the vertex index in the input
+ * registers is multiplied by the vertex shader's output size, a shift where
+ * that is a power of two, and the offset written into the unified store; then
+ * the USC task is issued.
+ *
+ * \param program Pointer to the PDS geometry shader program.
+ * \param buffer Pointer to the buffer for the program.
+ * \param gen_mode Generate the sizes, the data segment or the code segment.
+ * \param dev_info PVR device info structure.
+ * \returns Pointer to just beyond the buffer for the program.
+ */
+uint32_t *pvr_pds_generate_geometry_program(
+   struct pvr_pds_geometry_program *restrict program,
+   uint32_t *restrict buffer,
+   enum pvr_pds_generate_mode gen_mode,
+   const struct pvr_device_info *dev_info)
+{
+   const uint32_t num_vertices = program->num_vertices;
+   const uint32_t output_size = program->vertex_output_size;
+   const bool output_size_pot = util_is_power_of_two_nonzero(output_size);
+   const uint32_t num_masks = MIN2(num_vertices, 4);
+   const uint32_t num_doutw =
+      program->iterate_ir0 + program->iterate_ir1 + num_vertices;
+   uint32_t next_constant = PVR_PDS_CONSTANTS_BLOCK_BASE;
+   uint32_t next_temp = PVR_PDS_TEMPS_BLOCK_BASE;
+   uint32_t *constants = buffer;
+   uint32_t multiplier_constant = 0;
+   uint32_t zero_constant = 0;
+   uint32_t data_size = 0;
+   uint32_t temps_used = 0;
+   uint32_t code_size = 0;
+
+   assert(num_vertices >= 1 && num_vertices <= 6);
+   assert(output_size > 0);
+
+   /* IR0, IR1, then the vertex indices, one register per four vertices. */
+   uint32_t input_registers =
+      pvr_pds_get_temps(&next_temp,
+                        2 + DIV_ROUND_UP(num_vertices, 4),
+                        &temps_used);
+   uint32_t offset_temp = pvr_pds_get_temps(&next_temp, 2, &temps_used);
+
+   uint32_t doutu_constant =
+      pvr_pds_get_constants(&next_constant, 2, &data_size);
+   if (!output_size_pot) {
+      zero_constant = pvr_pds_get_constants(&next_constant, 2, &data_size);
+      multiplier_constant =
+         pvr_pds_get_constants(&next_constant, 1, &data_size);
+   }
+   uint32_t mask_constant =
+      pvr_pds_get_constants(&next_constant, num_masks, &data_size);
+   uint32_t doutw_constant =
+      pvr_pds_get_constants(&next_constant, num_doutw, &data_size);
+
+   if (gen_mode == PDS_GENERATE_DATA_SEGMENT) {
+      uint32_t vtxin = 0;
+      uint32_t doutw = 0;
+
+      pvr_pds_write_wide_constant(constants,
+                                  doutu_constant,
+                                  program->usc_task_control.src0);
+
+      if (!output_size_pot) {
+         pvr_pds_write_wide_constant(constants, zero_constant, 0);
+         pvr_pds_write_constant32(constants, multiplier_constant, output_size);
+      }
+
+      for (uint32_t i = 0; i < num_masks; i++)
+         pvr_pds_write_constant32(constants, mask_constant + i, 0xffu << (8 * i));
+
+      if (program->iterate_ir0) {
+         pvr_pds_write_constant32(
+            constants,
+            doutw_constant + doutw++,
+            pvr_pds_encode_doutw_src1(
+               vtxin++,
+               PVR_PDS_DOUTW_LOWER32,
+               PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_DEST_UNIFIED_STORE,
+               false,
+               dev_info));
+      }
+
+      if (program->iterate_ir1) {
+         pvr_pds_write_constant32(
+            constants,
+            doutw_constant + doutw++,
+            pvr_pds_encode_doutw_src1(
+               vtxin++,
+               PVR_PDS_DOUTW_UPPER32,
+               PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_DEST_UNIFIED_STORE,
+               false,
+               dev_info));
+      }
+
+      for (uint32_t i = 0; i < num_vertices; i++) {
+         uint32_t control = pvr_pds_encode_doutw_src1(
+            vtxin++,
+            PVR_PDS_DOUTW_LOWER32,
+            PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_DEST_UNIFIED_STORE,
+            false,
+            dev_info);
+
+         if (i == num_vertices - 1)
+            control |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_LAST_EN;
+
+         pvr_pds_write_constant32(constants, doutw_constant + doutw++, control);
+      }
+   } else if (gen_mode == PDS_GENERATE_CODE_SEGMENT) {
+      uint32_t doutw = 0;
+
+      if (program->iterate_ir0) {
+         *buffer++ = pvr_pds_encode_doutw64(0,
+                                            0,
+                                            doutw_constant + doutw++,
+                                            input_registers >> 1);
+      }
+
+      if (program->iterate_ir1) {
+         *buffer++ = pvr_pds_encode_doutw64(0,
+                                            0,
+                                            doutw_constant + doutw++,
+                                            input_registers >> 1);
+      }
+
+      for (uint32_t i = 0; i < num_vertices; i++) {
+         int32_t shift = output_size_pot ? util_logbase2(output_size) : 0;
+         uint32_t v = i;
+
+         if (program->swap_vertices_1_2 && (i == 1 || i == 2))
+            v = 3 - i;
+
+         /* The byte of this vertex, at the offset of its outputs. */
+         shift -= 8 * (v % 4);
+
+         *buffer++ =
+            pvr_pds_inst_encode_sftlp32(1,
+                                        0,
+                                        PVR_ROGUE_PDSINST_LOP_AND,
+                                        input_registers + 2 + v / 4,
+                                        mask_constant + v % 4,
+                                        (uint32_t)shift,
+                                        offset_temp);
+
+         if (!output_size_pot) {
+            *buffer++ = pvr_rogue_inst_encode_mad(0,
+                                                  0,
+                                                  0,
+                                                  multiplier_constant,
+                                                  offset_temp,
+                                                  zero_constant >> 1,
+                                                  offset_temp >> 1);
+         }
+
+         *buffer++ = pvr_pds_encode_doutw64(0,
+                                            0,
+                                            doutw_constant + doutw++,
+                                            offset_temp >> 1);
+      }
+
+      /* Issue the task to the USC if this is its last instance. */
+      *buffer++ = pvr_pds_encode_doutu(1, 1, doutu_constant >> 1);
+
+      /* End the program if the DOUTU did not already end it. */
+      *buffer++ = pvr_pds_inst_encode_halt(0);
+   }
+
+   code_size = num_doutw + num_vertices * (output_size_pot ? 1 : 2) + 2;
+
+   program->data_segment = constants;
+   program->data_size = data_size;
+   program->code_size = code_size;
+   program->temps_used = temps_used;
+
+   if (gen_mode == PDS_GENERATE_DATA_SEGMENT)
+      return constants + next_constant;
+
+   if (gen_mode == PDS_GENERATE_CODE_SEGMENT)
       return buffer;
 
    return NULL;

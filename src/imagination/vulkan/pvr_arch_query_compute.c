@@ -29,8 +29,11 @@
 #include <vulkan/vulkan.h>
 
 #include "common/pvr_iface.h"
+#include "common/pvr_tess_heap.h"
 #include "hwdef/rogue_hw_utils.h"
 #include "pco_uscgen_programs.h"
+#include "poly/geometry.h"
+#include "poly/tessellator.h"
 #include "pvr_bo.h"
 #include "pvr_buffer.h"
 #include "pvr_cmd_buffer.h"
@@ -40,8 +43,10 @@
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
 #include "pvr_query.h"
+#include "pvr_tess.h"
 #include "pvr_tex_state.h"
 #include "pvr_types.h"
+#include "util/u_atomic.h"
 #include "vk_alloc.h"
 #include "vk_command_pool.h"
 #include "vk_util.h"
@@ -397,13 +402,386 @@ void pvr_arch_device_destroy_compute_query_programs(struct pvr_device *device)
    pvr_destroy_compute_query_program(device, &device->reset_queries_shader);
 }
 
+static const enum pco_usclib_program
+   pvr_tess_usclib_programs[PVR_TESS_PROGRAM_COUNT] = {
+      [PVR_TESS_PROGRAM_ISOLINE] = CS_TESS_ISOLINE_COMMON,
+      [PVR_TESS_PROGRAM_TRI] = CS_TESS_TRI_COMMON,
+      [PVR_TESS_PROGRAM_QUAD] = CS_TESS_QUAD_COMMON,
+      [PVR_TESS_PROGRAM_PREFIX_RUNS] = CS_TESS_PREFIX_RUNS_COMMON,
+      [PVR_TESS_PROGRAM_PREFIX_SUM] = CS_TESS_PREFIX_SUM_COMMON,
+      [PVR_TESS_PROGRAM_PREFIX_FIXUP] = CS_TESS_PREFIX_FIXUP_COMMON,
+      [PVR_TESS_PROGRAM_HEAP_RESET] = CS_TESS_HEAP_RESET_COMMON,
+      [PVR_TESS_PROGRAM_SETUP_INDIRECT] = CS_TESS_SETUP_INDIRECT_COMMON,
+   };
+
+/* The kernel arguments, then the scratch memory's address and block size, are
+ * the shared registers of the tessellation kernels.
+ */
+static inline const pco_precomp_data *
+pvr_tess_precomp_data(enum pvr_tess_program program)
+{
+   return (const pco_precomp_data *)
+      pco_usclib_common[pvr_tess_usclib_programs[program]];
+}
+
+static struct pvr_tess_heap_ext *
+pvr_tess_heap_ext(const struct pvr_device *device)
+{
+   return (struct pvr_tess_heap_ext *)((struct poly_heap *)
+                                          device->tess.header->bo->map +
+                                       1);
+}
+
+/* Backs the heap's addresses up to size and the sink behind with one more
+ * buffer, after those that back the smaller size and its sink.
+ */
+static VkResult pvr_tess_heap_add_chunk(struct pvr_device *device,
+                                        uint32_t size)
+{
+   struct pvr_winsys *ws = device->ws;
+   const uint64_t start =
+      device->tess.chunk_count
+         ? (uint64_t)device->tess.size + PVR_TESS_HEAP_SINK_SIZE
+         : 0;
+   const uint64_t chunk_size = (uint64_t)size + PVR_TESS_HEAP_SINK_SIZE - start;
+   struct pvr_winsys_bo *bo;
+   VkResult result;
+
+   assert(device->tess.chunk_count < ARRAY_SIZE(device->tess.chunks));
+
+   result = ws->ops->buffer_create(ws,
+                                   chunk_size,
+                                   device->heaps.general_heap->page_size,
+                                   PVR_WINSYS_BO_TYPE_GPU,
+                                   0,
+                                   &bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (ws->ops->vma_map_range) {
+      result =
+         ws->ops->vma_map_range(device->tess.vma, start, bo, 0, chunk_size);
+   } else {
+      assert(!start);
+      result = ws->ops->vma_map(device->tess.vma, bo, 0, chunk_size, NULL);
+   }
+
+   if (result != VK_SUCCESS) {
+      ws->ops->buffer_destroy(bo);
+      return result;
+   }
+
+   device->tess.chunks[device->tess.chunk_count].bo = bo;
+   device->tess.chunks[device->tess.chunk_count].size = chunk_size;
+   device->tess.chunk_count++;
+   device->tess.size = size;
+
+   return VK_SUCCESS;
+}
+
+static void pvr_tess_heap_finish(struct pvr_device *device)
+{
+   struct pvr_winsys *ws = device->ws;
+   uint64_t start = 0;
+
+   for (uint32_t i = 0; i < device->tess.chunk_count; i++) {
+      struct pvr_winsys_bo *bo = device->tess.chunks[i].bo;
+      const uint64_t chunk_size = device->tess.chunks[i].size;
+
+      if (ws->ops->vma_map_range)
+         ws->ops->vma_unmap_range(device->tess.vma, start, bo, chunk_size);
+      else
+         ws->ops->vma_unmap(device->tess.vma);
+
+      ws->ops->buffer_destroy(bo);
+      start += chunk_size;
+   }
+
+   device->tess.chunk_count = 0;
+
+   if (device->tess.vma) {
+      ws->ops->heap_free(device->tess.vma);
+      device->tess.vma = NULL;
+   }
+
+   if (device->tess.header) {
+      pvr_bo_free(device, device->tess.header);
+      device->tess.header = NULL;
+   }
+}
+
+/* The heap starts at its smallest size, with the addresses of its largest
+ * size set aside so that it grows in place: the draws recorded before keep
+ * its address.
+ */
+static VkResult pvr_tess_heap_init(struct pvr_device *device)
+{
+   struct pvr_winsys *ws = device->ws;
+   struct pvr_winsys_heap *heap = device->heaps.general_heap;
+   const bool grows = ws->ops->vma_map_range;
+   VkResult result;
+
+   static_assert(sizeof(struct poly_heap) + sizeof(struct pvr_tess_heap_ext) <=
+                    PVR_TESS_HEAP_HEADER_SIZE,
+                 "The tessellation heap header is too small");
+
+   result =
+      pvr_bo_alloc(device,
+                   heap,
+                   PVR_TESS_HEAP_HEADER_SIZE,
+                   pvr_get_slc_cache_line_size(&device->pdevice->dev_info),
+                   PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                   &device->tess.header);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = ws->ops->heap_alloc(heap,
+                                (grows ? PVR_TESS_HEAP_MAX_SIZE
+                                       : PVR_TESS_HEAP_FIXED_SIZE) +
+                                   PVR_TESS_HEAP_SINK_SIZE,
+                                heap->page_size,
+                                &device->tess.vma);
+   if (result != VK_SUCCESS)
+      goto err_finish;
+
+   result = pvr_tess_heap_add_chunk(device,
+                                    grows ? PVR_TESS_HEAP_MIN_SIZE
+                                          : PVR_TESS_HEAP_FIXED_SIZE);
+   if (result != VK_SUCCESS)
+      goto err_finish;
+
+   *(struct poly_heap *)device->tess.header->bo->map = (struct poly_heap){
+      .base = device->tess.vma->dev_addr.addr,
+      .size = device->tess.size,
+   };
+   *pvr_tess_heap_ext(device) = (struct pvr_tess_heap_ext){
+      .size = device->tess.size,
+   };
+
+   return VK_SUCCESS;
+
+err_finish:
+   pvr_tess_heap_finish(device);
+
+   return result;
+}
+
+VkResult pvr_arch_device_init_tess(struct pvr_device *device)
+{
+   VkResult result = VK_SUCCESS;
+   unsigned p = 0;
+
+   simple_mtx_lock(&device->tess.mtx);
+
+   if (device->tess.initialized)
+      goto out_unlock;
+
+   for (; p < PVR_TESS_PROGRAM_COUNT; p++) {
+      result = pvr_create_compute_query_precomp_program(
+         device,
+         pvr_tess_usclib_programs[p],
+         pvr_tess_precomp_data(p)->shareds,
+         &device->tess.programs[p]);
+      if (result != VK_SUCCESS)
+         goto err_destroy_programs;
+   }
+
+   result = pvr_tess_heap_init(device);
+   if (result != VK_SUCCESS)
+      goto err_destroy_programs;
+
+   p_atomic_set(&device->tess.initialized, true);
+   goto out_unlock;
+
+err_destroy_programs:
+   while (p--)
+      pvr_destroy_compute_query_program(device, &device->tess.programs[p]);
+
+out_unlock:
+   simple_mtx_unlock(&device->tess.mtx);
+
+   return result;
+}
+
+/* Called at each submission: when a draw asked the heap for more than it
+ * has, its addresses get one more buffer behind, and the renders that start
+ * once a job was submitted after that take the larger size: the kernel
+ * flushes the GPU MMU of the new mapping only then, and the reset kernels of
+ * renders queued before would allocate from it. The draws that did not fit
+ * were left out; the next frames have them.
+ */
+void pvr_arch_tess_heap_grow(struct pvr_device *device)
+{
+   if (!p_atomic_read(&device->tess.initialized) ||
+       !device->ws->ops->vma_map_range)
+      return;
+
+   simple_mtx_lock(&device->tess.mtx);
+
+   struct pvr_tess_heap_ext *ext = pvr_tess_heap_ext(device);
+   uint32_t size = device->tess.size;
+
+   if (p_atomic_read(&ext->size) < size &&
+       (int32_t)(p_atomic_read(&device->ws->job_submit_done) -
+                 device->tess.mapped_at) > 0)
+      p_atomic_set(&ext->size, size);
+
+   /* What draws asked for since the last submission. A draw that wants more
+    * than the heap can have fits at no size, and a size whose chunk could
+    * not be made is tried again only after PVR_TESS_HEAP_RETRY submissions.
+    */
+   const uint32_t wanted = p_atomic_read(&ext->wanted);
+   if (wanted)
+      p_atomic_set(&ext->wanted, 0);
+
+   if (wanted > size && wanted <= PVR_TESS_HEAP_MAX_SIZE &&
+       device->tess.chunk_count < ARRAY_SIZE(device->tess.chunks)) {
+      while (size < wanted)
+         size *= 4;
+
+      size = MIN2(size, PVR_TESS_HEAP_MAX_SIZE);
+
+      const uint32_t tickets = p_atomic_read(&device->ws->job_submit_tickets);
+
+      if (size != device->tess.failed_size ||
+          tickets - device->tess.failed_at >= PVR_TESS_HEAP_RETRY) {
+         if (pvr_tess_heap_add_chunk(device, size) == VK_SUCCESS) {
+            /* Submissions that took their ticket before now may have entered
+             * the kernel, and flushed, before the mapping.
+             */
+            device->tess.mapped_at =
+               p_atomic_read(&device->ws->job_submit_tickets);
+            device->tess.failed_size = 0;
+         } else {
+            device->tess.failed_size = size;
+            device->tess.failed_at = tickets;
+         }
+      }
+   }
+
+   simple_mtx_unlock(&device->tess.mtx);
+}
+
+void pvr_arch_device_finish_tess(struct pvr_device *device)
+{
+   if (device->tess.initialized) {
+      pvr_tess_heap_finish(device);
+
+      for (unsigned p = 0; p < PVR_TESS_PROGRAM_COUNT; p++)
+         pvr_destroy_compute_query_program(device, &device->tess.programs[p]);
+   }
+
+   simple_mtx_destroy(&device->tess.queue_mtx);
+   simple_mtx_destroy(&device->tess.mtx);
+}
+
+/* Dispatches one of the tessellation kernels in work groups of the size it
+ * was built for: as many as given, or as the three words at the indirect
+ * address say.
+ */
+VkResult pvr_arch_tess_dispatch(struct pvr_cmd_buffer *cmd_buffer,
+                                struct pvr_sub_cmd_compute *sub_cmd,
+                                enum pvr_tess_program program,
+                                const void *args,
+                                uint32_t args_size,
+                                uint32_t workgroups,
+                                pvr_dev_addr_t indirect_addr)
+{
+   const struct pvr_compute_query_shader *prog =
+      &cmd_buffer->device->tess.programs[program];
+   const pco_precomp_data *precomp = pvr_tess_precomp_data(program);
+   const uint32_t args_dwords = DIV_ROUND_UP(args_size, sizeof(uint32_t));
+   uint32_t const_buffer[32] = { 0 };
+   struct pvr_suballoc_bo *pvr_bo;
+   VkResult result;
+
+   assert(precomp->shareds <= ARRAY_SIZE(const_buffer));
+   memcpy(const_buffer, args, args_size);
+
+   if (precomp->scratch) {
+      struct pvr_instance_mem *scratch_mem = &cmd_buffer->state.scratch_mem;
+
+      result = pvr_arch_cmd_buffer_get_instance_mem(cmd_buffer,
+                                                    scratch_mem,
+                                                    precomp->scratch);
+      if (result != VK_SUCCESS)
+         return result;
+
+      assert(args_dwords + 3 <= precomp->shareds);
+      const_buffer[args_dwords] = scratch_mem->bo->dev_addr.addr & 0xffffffff;
+      const_buffer[args_dwords + 1] = scratch_mem->bo->dev_addr.addr >> 32;
+      const_buffer[args_dwords + 2] = scratch_mem->block_size;
+   }
+
+   /* The spill memory's words follow those of the scratch memory. */
+   if (precomp->spill) {
+      const uint32_t spill_info = args_dwords + (precomp->scratch ? 3 : 0);
+      struct pvr_instance_mem *spill_mem = &cmd_buffer->state.spill_mem;
+
+      result = pvr_arch_cmd_buffer_get_instance_mem(cmd_buffer,
+                                                    spill_mem,
+                                                    precomp->spill);
+      if (result != VK_SUCCESS)
+         return result;
+
+      assert(spill_info + 3 <= precomp->shareds);
+      const_buffer[spill_info] = spill_mem->bo->dev_addr.addr & 0xffffffff;
+      const_buffer[spill_info + 1] = spill_mem->bo->dev_addr.addr >> 32;
+      const_buffer[spill_info + 2] = spill_mem->block_size;
+   }
+
+   struct pvr_private_compute_pipeline pipeline = {
+      .pds_code_offset = prog->pds_prim_code.code_offset,
+      .pds_data_offset = prog->pds_prim_code.data_offset,
+      .pds_data_size_dw = prog->primary_data_size_dw,
+      .pds_temps_used = prog->primary_num_temps,
+      /* As the query programs: the work group ID, the local invocation
+       * index.
+       */
+      .coeff_regs_count = 3,
+      .unified_store_regs_count = 8,
+      .workgroup_size = {
+         .width = program >= PVR_TESS_PROGRAM_PREFIX_SUM
+                     ? 1
+                     : ROGUE_MAX_INSTANCES_PER_TASK,
+         .height = 1,
+         .depth = 1,
+      },
+      .indirect_addr = indirect_addr,
+      .pds_shared_update_code_offset = prog->pds_sec_code.code_offset,
+      .const_shared_regs_count = precomp->shareds,
+   };
+
+   result = pvr_arch_cmd_buffer_upload_general(
+      cmd_buffer,
+      const_buffer,
+      PVR_DW_TO_BYTES(pipeline.const_shared_regs_count),
+      &pvr_bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   pipeline.const_buffer_addr = pvr_bo->dev_addr;
+
+   result = pvr_write_compute_query_pds_data_section(cmd_buffer, prog, &pipeline);
+   if (result != VK_SUCCESS)
+      return result;
+
+   pvr_arch_compute_update_shared_private(cmd_buffer, sub_cmd, &pipeline);
+   pvr_arch_compute_update_kernel_private(cmd_buffer,
+                                          sub_cmd,
+                                          &pipeline,
+                                          (uint32_t[]){ workgroups, 1, 1 });
+
+   return VK_SUCCESS;
+}
+
 /* TODO: Split this function into per program type functions. */
 VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
                                     const struct pvr_query_info *query_info)
 {
    struct pvr_device *device = cmd_buffer->device;
    const struct pvr_compute_query_shader *query_prog;
-   struct pvr_private_compute_pipeline pipeline;
+   struct pvr_private_compute_pipeline pipeline = { 0 };
    uint32_t num_query_indices;
    uint32_t *const_buffer;
    struct pvr_suballoc_bo *pvr_bo;
@@ -512,11 +890,11 @@ VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
       uint64_t dest_addr = dev_addr.addr;
 
       dev_addr =
-         PVR_DEV_ADDR_OFFSET(pool->availability_buffer->dev_addr, avail_offset);
+         PVR_DEV_ADDR_OFFSET(pvr_query_pool_availability_addr(pool), avail_offset);
       uint64_t avail_addr = dev_addr.addr;
 
       dev_addr =
-         PVR_DEV_ADDR_OFFSET(pool->result_buffer->dev_addr, result_offset);
+         PVR_DEV_ADDR_OFFSET(pvr_query_pool_result_addr(pool), result_offset);
       uint64_t result_addr = dev_addr.addr;
 
       const_buffer[PVR_QUERY_COPY_DATA_INDEX_COUNT] = num_query_indices;
@@ -535,7 +913,8 @@ VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
          query_info->copy_query_results.stride;
 
       const_buffer[PVR_QUERY_COPY_DATA_FLAGS] =
-         query_info->copy_query_results.flags;
+         query_info->copy_query_results.flags |
+         (pool->timestamp_bo ? PVR_QUERY_COPY_FLAG_RESULT_64 : 0);
 
       const_buffer[PVR_QUERY_COPY_DATA_RESULT_STRIDE] = result_stride;
       const_buffer[PVR_QUERY_COPY_DATA_REPORT_COUNT] = report_count;
@@ -549,19 +928,26 @@ VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
                      query_info->reset_query_pool.query_pool);
 
       const uint32_t report_count = pool->query_report_count;
-      const uint32_t result_stride = pool->result_elem_stride;
+      const uint32_t result_stride =
+         pool->timestamp_bo ? sizeof(uint32_t) : pool->result_elem_stride;
 
       uint64_t result_offset =
          (uint64_t)query_info->reset_query_pool.first_query * result_stride;
       uint64_t avail_offset =
          query_info->reset_query_pool.first_query * sizeof(uint32_t);
 
+      /* The program resets 32-bit results: a timestamp pool has it reset only
+       * the availability words, which are all that tells unwritten timestamps.
+       */
       pvr_dev_addr_t dev_addr =
-         PVR_DEV_ADDR_OFFSET(pool->result_buffer->dev_addr, result_offset);
+         pool->timestamp_bo
+            ? PVR_DEV_ADDR_OFFSET(pvr_query_pool_availability_addr(pool),
+                                  avail_offset)
+            : PVR_DEV_ADDR_OFFSET(pool->result_buffer->dev_addr, result_offset);
       uint64_t result_addr = dev_addr.addr;
 
       dev_addr =
-         PVR_DEV_ADDR_OFFSET(pool->availability_buffer->dev_addr, avail_offset);
+         PVR_DEV_ADDR_OFFSET(pvr_query_pool_availability_addr(pool), avail_offset);
       uint64_t avail_addr = dev_addr.addr;
 
       const_buffer[PVR_QUERY_RESET_DATA_INDEX_COUNT] = num_query_indices;

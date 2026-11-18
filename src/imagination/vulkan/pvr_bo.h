@@ -40,7 +40,6 @@
 #include "util/simple_mtx.h"
 
 struct pvr_device;
-struct pvr_dump_ctx;
 struct pvr_winsys_bo;
 struct pvr_winsys_vma;
 struct pvr_winsys_heap;
@@ -72,8 +71,11 @@ struct pvr_suballocator {
 
    /* Current buffer object where sub-allocations are made from */
    struct pvr_bo *bo;
-   /* Previous buffer that can be used when a new buffer object is needed */
-   struct pvr_bo *bo_cached;
+   /* Previous buffers that can be used when a new buffer object is needed,
+    * the most recently freed first.
+    */
+   struct list_head bos_cached;
+   uint32_t bos_cached_count;
    /* Track from where to start the next sub-allocation */
    uint32_t next_offset;
 };
@@ -158,9 +160,5 @@ void pvr_bo_store_destroy(struct pvr_device *device);
 struct pvr_bo *pvr_bo_store_lookup(struct pvr_device *device,
                                    pvr_dev_addr_t addr);
 bool pvr_bo_store_dump(struct pvr_device *device);
-
-void pvr_bo_list_dump(struct pvr_dump_ctx *ctx,
-                      const struct list_head *bo_list,
-                      uint32_t bo_size);
 
 #endif /* PVR_BO_H */

@@ -38,6 +38,10 @@ static const struct debug_named_value debug_control[] = {
      "Dump descriptor set and pipeline layouts." },
    { "info", PVR_DEBUG_INFO,
      "Display information about the driver and device." },
+   { "nofbc", PVR_DEBUG_NO_FBC,
+     "Do not compress frame buffers." },
+   { "fbc_small", PVR_DEBUG_FBC_SMALL,
+     "Compress images under 128x128 too, from 16x16 on." },
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

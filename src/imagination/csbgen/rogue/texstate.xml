@@ -410,6 +410,9 @@ SOFTWARE.
       <field name="frame_buffer_compression_addressing_mode" start="54" end="54" type="bool">
         <doc>Flag to indicate the addressmode to be used when frame buffer compression is enabled: 0 direct addressing, 1 indirect addressing.</doc>
       </field>
+      <field name="tpu_compression" start="54" end="54" type="bool">
+        <doc>Flag to indicate a compressed texture format, which the TPU decompresses; the same bit as frame_buffer_compression_addressing_mode, which applies with frame buffer compression.</doc>
+      </field>
     <condition type="endif" check="TPU_IMAGE_STATE_V2"/>
     <field name="texaddr" start="16" end="53" shift="2" type="address">
       <doc>Address in 32-bit units.</doc>
@@ -454,6 +457,9 @@ SOFTWARE.
       </field>
       <field name="frame_buffer_compression_addressing_mode" start="54" end="54" type="bool">
         <doc>Flag to indicate the addressmode to be used when frame buffer compression is enabled: 0 direct addressing, 1 indirect addressing.</doc>
+      </field>
+      <field name="tpu_compression" start="54" end="54" type="bool">
+        <doc>Flag to indicate a compressed texture format, which the TPU decompresses; the same bit as frame_buffer_compression_addressing_mode, which applies with frame buffer compression.</doc>
       </field>
     <condition type="endif" check="TPU_IMAGE_STATE_V2"/>
     <field name="texaddr" start="16" end="53" shift="2" type="address">

@@ -12,6 +12,7 @@
  */
 
 #include "pvr_sampler.h"
+#include "util/u_atomic.h"
 
 #include "vk_log.h"
 
@@ -77,6 +78,17 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
 
    mag_filter = pCreateInfo->magFilter;
    min_filter = pCreateInfo->minFilter;
+
+   if (pCreateInfo->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+       pCreateInfo->addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+       pCreateInfo->addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
+      p_atomic_set(&device->border_samplers, true);
+   }
+
+   sampler->base_level_only =
+      pCreateInfo->unnormalizedCoordinates || pCreateInfo->maxLod <= 0.0f ||
+      (pCreateInfo->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+       pCreateInfo->maxLod < 0.5f);
 
    result = pvr_arch_border_color_table_get_or_create_entry(
       device,
@@ -253,7 +265,7 @@ void PVR_PER_ARCH(DestroySampler)(VkDevice _device,
       return;
 
    pvr_arch_border_color_table_release_entry(device->border_color_table,
-                                             sampler->border_color_table_index);
+                                             sampler);
 
    vk_sampler_destroy(&device->vk, pAllocator, &sampler->vk);
 }

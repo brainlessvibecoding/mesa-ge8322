@@ -31,6 +31,7 @@
 VkResult pvr_srv_winsys_create(int render_fd,
                                int display_fd,
                                const VkAllocationCallbacks *alloc,
+                               VkSystemAllocationScope alloc_scope,
                                struct pvr_winsys **ws_out);
 
 #endif /* PVR_SRV_PUBLIC_H */

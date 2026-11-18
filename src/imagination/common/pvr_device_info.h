@@ -291,6 +291,10 @@ struct pvr_device_features {
    bool has_tf_bicubic_filter : 1;
    bool has_tile_per_usc : 1;
    bool has_tile_size_16x16 : 1;
+   /* 3D transfers sample at the pixel corner, not the centre (the firmware sets
+    * no sample position for them).
+    */
+   bool has_tq_corner_sample_pos : 1;
    bool has_tile_size_x : 1;
    bool has_tile_size_y : 1;
    bool has_tpu_array_textures : 1;
@@ -435,6 +439,12 @@ struct pvr_device_runtime_info {
    uint64_t max_coeffs;
    uint64_t cdm_max_local_mem_size_regs;
    uint32_t core_count;
+
+   /* Version of the frame buffer compression of the GPU when the kernel
+    * invalidates its decompression caches after the jobs that ask for it,
+    * else 0.
+    */
+   uint32_t fbcdc_version;
    struct pvr_device_fw_info fw_info;
 };
 

@@ -40,6 +40,25 @@ vs_passthrough_rta_common(void)
    nir_uvsw_write_pco(4, nir_load_vtxin_pco(1, 3));
 }
 
+/* gl_Position = vec4(in.xyz, 1.0f) where the layer in.w is the view index
+ * in the register after it, else out of the clip volume: the clear of a layer
+ * in a render of one view per layer.
+ */
+KERNEL(1)
+vs_passthrough_layered_common(void)
+{
+   uint3 pos = nir_load_vtxin_pco(3, 0);
+   uint layer = nir_load_vtxin_pco(1, 3);
+   uint view = nir_load_vtxin_pco(1, 4);
+   uint outside = as_uint(2.0f);
+
+   if (layer != view)
+      pos = (uint3)(outside, outside, outside);
+
+   nir_uvsw_write_pco(0, pos);
+   nir_uvsw_write_pco(3, 1.0f);
+}
+
 /* TODO: uint index = cl_global_id.x;
  * instead of this function once things
  * are properly hooked up.
@@ -116,25 +135,37 @@ cs_query_copy_common(void)
 
          for (unsigned r = 0; r < report_count; ++r) {
             uint2 dest_addr = nir_umad64_32(r, dest_elem_stride, dest_base_addr.x, dest_base_addr.y);
-            uint2 result_addr = nir_umad64_32(r, report_stride, result_base_addr.x, result_base_addr.y);
-            uint result = nir_dma_ld_pco(1, result_addr);
 
-            /* TODO: for 64/32-bit writes, just prep the 64-bit one and set the burst-length variably. */
-            if (is_64bit)
-               nir_dma_st_pco(false, dest_addr, result, 0);
-            else
-               nir_dma_st_pco(false, dest_addr, result);
+            if (flags & PVR_QUERY_COPY_FLAG_RESULT_64) {
+               uint2 result_addr = nir_umad64_32(r, sizeof(uint64_t), result_base_addr.x, result_base_addr.y);
+               uint2 result = nir_dma_ld_pco(2, result_addr);
+
+               if (is_64bit)
+                  nir_dma_st_pco(false, dest_addr, result.x, result.y);
+               else
+                  nir_dma_st_pco(false, dest_addr, result.x);
+            } else {
+               uint2 result_addr = nir_umad64_32(r, report_stride, result_base_addr.x, result_base_addr.y);
+               uint result = nir_dma_ld_pco(1, result_addr);
+
+               /* TODO: for 64/32-bit writes, just prep the 64-bit one and set the burst-length variably. */
+               if (is_64bit)
+                  nir_dma_st_pco(false, dest_addr, result, 0);
+               else
+                  nir_dma_st_pco(false, dest_addr, result);
+            }
          }
       }
 
+      /* The availability words hold ~0 for available; the result holds 1. */
       if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
          uint2 dest_addr = nir_umad64_32(report_count, dest_elem_stride, dest_base_addr.x, dest_base_addr.y);
 
          /* TODO: for 64/32-bit writes, just prep the 64-bit one and set the burst-length variably. */
          if (is_64bit)
-            nir_dma_st_pco(false, dest_addr, available, 0);
+            nir_dma_st_pco(false, dest_addr, available ? 1 : 0, 0);
          else
-            nir_dma_st_pco(false, dest_addr, available);
+            nir_dma_st_pco(false, dest_addr, available ? 1 : 0);
       }
    }
 }

@@ -633,10 +633,15 @@ zink_init_shader_caps(struct zink_screen *screen)
       /* spirv requires 32bit derivative srcs and dests */
       caps->fp16_derivatives = false;
 
+      /* PowerVR's compiler does 16-bit float arithmetic in 32 bits and
+       * rounds each result to 16 bits, so mediump lowered to 16 bits only
+       * adds instructions there.
+       */
       caps->fp16 =
-         screen->info.feats12.shaderFloat16 ||
-         (screen->info.have_KHR_shader_float16_int8 &&
-          screen->info.shader_float16_int8_feats.shaderFloat16);
+         zink_driverid(screen) != VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA &&
+         (screen->info.feats12.shaderFloat16 ||
+          (screen->info.have_KHR_shader_float16_int8 &&
+           screen->info.shader_float16_int8_feats.shaderFloat16));
       caps->fp16_no_denorms = caps->fp16 && !screen->info.props12.shaderDenormPreserveFloat16
          && screen->info.props12.shaderDenormFlushToZeroFloat16;
       caps->glsl_16bit_load_dst = true;
@@ -1011,12 +1016,12 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    caps->glsl_feature_level_compatibility =
    caps->glsl_feature_level = 460;
-   caps->fs_sample_variables = true;
    /* Without ARB_compute_shader (fewer than 1024 invocations per work group)
     * there is no ARB_ES3_1_compatibility, and only this level gives the
     * extensions of ES 3.2 that depend on it.
     */
    caps->essl_feature_level = 320;
+   caps->fs_sample_variables = true;
 
    caps->compute = true;
 

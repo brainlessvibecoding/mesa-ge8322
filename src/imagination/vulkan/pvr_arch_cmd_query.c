@@ -139,7 +139,9 @@ void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
       .type = PVR_EVENT_TYPE_BARRIER,
       .barrier = {
          .wait_for_stage_mask = PVR_PIPELINE_STAGE_QUERY_BIT,
-         .wait_at_stage_mask = PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS | PVR_PIPELINE_STAGE_TRANSFER_BIT,
+         .wait_at_stage_mask = PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS |
+                               PVR_PIPELINE_STAGE_COMPUTE_BIT |
+                               PVR_PIPELINE_STAGE_TRANSFER_BIT,
       },
    };
 }
@@ -169,8 +171,10 @@ static void pvr_occlusion_query_begin(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    uint32_t view_count = 1;
 
-   /* Occlusion queries can't be nested. */
-   assert(!state->vis_test_enabled);
+   /* Occlusion queries can't be nested. A secondary command buffer may begin
+    * its own while no query of the primary would be active.
+    */
+   assert(!state->vis_test_enabled || state->vis_reg_inherited);
 
    if (state->current_sub_cmd &&
        state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
@@ -205,18 +209,25 @@ static void pvr_occlusion_query_begin(struct pvr_cmd_buffer *cmd_buffer,
    state->query_pools[PVR_QUERY_POOL_INDEX_OCCLUSION] = pool;
    state->vis_test_enabled = true;
    state->vis_reg = query;
+   state->vis_reg_inherited = false;
    state->dirty.vis_test = true;
 
-   /* Add the index to the list for this render. */
+   /* Add the index to the list for this render: a multiview render uses as
+    * many consecutive queries as it has views.
+    */
    for (uint32_t i = 0; i < view_count; i++) {
-      util_dynarray_append(&state->query_indices, query);
+      util_dynarray_append(&state->query_indices, query + i);
    }
 }
 
 static void pvr_occlusion_query_end(struct pvr_cmd_buffer *cmd_buffer)
 {
-   cmd_buffer->state.vis_test_enabled = false;
-   cmd_buffer->state.dirty.vis_test = true;
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   /* A secondary command buffer goes back to the query it inherited. */
+   state->vis_test_enabled = state->vis_test_inherited;
+   state->vis_reg_inherited = state->vis_test_inherited;
+   state->dirty.vis_test = true;
 }
 
 void PVR_PER_ARCH(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,

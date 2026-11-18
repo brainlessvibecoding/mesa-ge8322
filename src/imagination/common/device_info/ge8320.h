@@ -50,6 +50,7 @@
    .has_tile_size_x = true, \
    .has_tile_size_y = true, \
    .has_tpu_parallel_instances = true, \
+   .has_transform_feedback_query_bits = true, \
    .has_unified_store_depth = true, \
    .has_usc_f16sop_u8 = true, \
    .has_usc_itrsmp = true, \
@@ -76,6 +77,7 @@
    .tile_size_x = 16U, \
    .tile_size_y = 16U, \
    .tpu_parallel_instances = 4U, \
+   .transform_feedback_query_bits = 32U, \
    .unified_store_depth = 208U, \
    .usc_itr_parallel_instances = 16U, \
    .usc_min_output_registers_per_pix = 2U, \

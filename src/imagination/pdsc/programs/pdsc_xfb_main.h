@@ -128,8 +128,10 @@ pdsc_xfb_main_runtime_gen(void *mem_ctx,
       varying_idx++;
    }
 
-   if (pg_count)
+   if (pg_count) {
       pdsc_stm(p, pg_src0, pg_src1, pg_src2, pg_src3);
+      pdsc_stm(p, pg_src0, pg_src1, pg_src2, pg_src3, .tst = true);
+   }
 
    pdsc_halt(p);
 

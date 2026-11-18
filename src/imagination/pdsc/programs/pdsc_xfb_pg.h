@@ -15,13 +15,15 @@
 
 #include <stdint.h>
 
-/* Primitives generated queries count with an STM of their own, which writes
- * one dword of every primitive to an address it does not move on from, below
- * a limit that is never reached: its count of primitives needed is that of
- * the primitives the last stage before the rasterizer gives, whether
- * transform feedback is active or not. The count lives in the persistent
- * temps PVR_XFB_PG_PTEMP_SRC0 and PVR_XFB_PG_PTEMP_SRC1 for a graphics sub
- * command; the store program adds it to the query's result.
+/* Primitives generated queries count with STMs of their own, which write
+ * one dword of every primitive to an address they do not move on from, below
+ * a limit that is never reached. An STM that ends a primitive counts it as
+ * written, a test that ends one as needed: the test after the write makes the
+ * count of primitives needed that of the primitives the last stage before the
+ * rasterizer gives, whether transform feedback is active or not. The count
+ * lives in the persistent temps PVR_XFB_PG_PTEMP_SRC0 and
+ * PVR_XFB_PG_PTEMP_SRC1 for a graphics sub command; the store program adds it
+ * to the query's result.
  */
 
 /* The program the TA runs for each primitive while a primitives generated
@@ -43,6 +45,7 @@ static inline pdsc_program *pdsc_xfb_pg_count_gen(void *mem_ctx,
    pdsc_mov64(p, src3, src3_value);
 
    pdsc_stm(p, pg_src0, pg_src1, src2, src3);
+   pdsc_stm(p, pg_src0, pg_src1, src2, src3, .tst = true);
 
    pdsc_halt(p);
 

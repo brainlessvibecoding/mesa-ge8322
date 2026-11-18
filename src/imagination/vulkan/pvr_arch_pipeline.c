@@ -4297,11 +4297,10 @@ pvr_xfb_output_is_contiguous(const nir_xfb_info *const xfb_info,
    return true;
 }
 
-static uint32_t
-pvr_xfb_build_varyings(const pco_vs_data *const out_data,
-                       const nir_xfb_info *const xfb_info,
-                       const uint32_t *const indices,
-                       struct pvr_xfb_varying *const varyings)
+static uint32_t pvr_xfb_build_varyings(const pco_vs_data *const out_data,
+                                       const nir_xfb_info *const xfb_info,
+                                       const uint32_t *const indices,
+                                       struct pvr_xfb_varying *const varyings)
 {
    const nir_xfb_output_info *const first = &xfb_info->outputs[indices[0]];
    const pco_range *const vs_varyings = out_data->varyings;

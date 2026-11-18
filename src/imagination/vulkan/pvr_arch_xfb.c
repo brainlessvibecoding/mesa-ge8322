@@ -501,7 +501,8 @@ static struct pdsc_stm_src3
 pvr_xfb_pg_stm_src3(const struct pvr_cmd_buffer *cmd_buffer);
 
 static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
-{   struct pvr_xfb_program_input xfb_config = { 0 };
+{
+   struct pvr_xfb_program_input xfb_config = { 0 };
    struct pvr_pds_xfb_init_program_input init_input = { 0 };
    struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
    struct pvr_program_info *init_pds_upload =
@@ -541,12 +542,12 @@ static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
     * take three constants after those of the varyings; with no room left,
     * transform feedback goes on without them.
     */
-   const bool count_room =
-      xfb_config.varying_count + 3 <= PVR_XFB_MAX_TOTAL_VARYINGS;
-   const bool needed_count =
-      count_room && xfb_shader_state->buffer_group_count > 0;
-   const bool pg_count =
-      count_room && cmd_buffer->state.xfb_state.pg.pool != NULL;
+   const bool count_room = xfb_config.varying_count + 3 <=
+                           PVR_XFB_MAX_TOTAL_VARYINGS;
+   const bool needed_count = count_room &&
+                             xfb_shader_state->buffer_group_count > 0;
+   const bool pg_count = count_room &&
+                         cmd_buffer->state.xfb_state.pg.pool != NULL;
 
    xfb_main_prog =
       pdsc_xfb_main_runtime_gen(NULL,
@@ -837,8 +838,7 @@ static VkResult pvr_xfb_start(struct pvr_cmd_buffer *cmd_buffer)
 static VkResult pvr_xfb_update_main_program(struct pvr_cmd_buffer *cmd_buffer)
 {
    struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
-   const struct pvr_program_info resume_program =
-      xfb_state->pds_resume_program;
+   const struct pvr_program_info resume_program = xfb_state->pds_resume_program;
    pvr_dev_addr_t ptemps_addr[ARRAY_SIZE(xfb_state->ptemps_addr)];
    VkResult result;
 
@@ -1442,10 +1442,10 @@ pvr_xfb_pg_stm_src3(const struct pvr_cmd_buffer *cmd_buffer)
 }
 
 static VkResult pvr_xfb_upload_state_program(struct pvr_cmd_buffer *cmd_buffer,
-                                  pdsc_program *p,
-                                  const pdsc_patch *patches,
-                                  uint32_t patch_count,
-                                  struct pvr_program_info *info)
+                                             pdsc_program *p,
+                                             const pdsc_patch *patches,
+                                             uint32_t patch_count,
+                                             struct pvr_program_info *info)
 {
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&cmd_buffer->device->pdevice->dev_info);
@@ -1530,16 +1530,16 @@ static VkResult pvr_xfb_pg_init(struct pvr_cmd_buffer *cmd_buffer,
       .ptemp_address = pdsc_ref_ptemp64(PVR_XFB_PG_PTEMP_SRC0),
       .address = scratch->dev_addr.addr,
    };
-   const struct pdsc_st32_src0 result_st = pvr_xfb_pg_st32(
-      p,
-      PVR_XFB_PG_INIT_REF_ID_RESULT_ST_SRC0,
-      2,
-      pvr_xfb_pg_result_addr(pool, query));
-   const struct pdsc_st32_src0 availability_st = pvr_xfb_pg_st32(
-      p,
-      PVR_XFB_PG_INIT_REF_ID_AVAILABILITY_ST_SRC0,
-      1,
-      pvr_xfb_pg_availability_addr(pool, query));
+   const struct pdsc_st32_src0 result_st =
+      pvr_xfb_pg_st32(p,
+                      PVR_XFB_PG_INIT_REF_ID_RESULT_ST_SRC0,
+                      2,
+                      pvr_xfb_pg_result_addr(pool, query));
+   const struct pdsc_st32_src0 availability_st =
+      pvr_xfb_pg_st32(p,
+                      PVR_XFB_PG_INIT_REF_ID_AVAILABILITY_ST_SRC0,
+                      1,
+                      pvr_xfb_pg_availability_addr(pool, query));
 
    const pdsc_patch patches[] = {
       { .patch_id = PVR_XFB_PG_INIT_PATCH_ID_STM_SRC0,
@@ -1550,7 +1550,11 @@ static VkResult pvr_xfb_pg_init(struct pvr_cmd_buffer *cmd_buffer,
         .value = zero_query ? pdsc_st32_src0_pack(p, &availability_st) : 0 },
    };
 
-   result = pvr_xfb_upload_state_program(cmd_buffer, p, patches, ARRAY_SIZE(patches), &info);
+   result = pvr_xfb_upload_state_program(cmd_buffer,
+                                         p,
+                                         patches,
+                                         ARRAY_SIZE(patches),
+                                         &info);
    if (result != VK_SUCCESS)
       return result;
 
@@ -1560,8 +1564,9 @@ static VkResult pvr_xfb_pg_init(struct pvr_cmd_buffer *cmd_buffer,
 /* Adds the count to the query's result where add_count, and marks the query
  * available where available.
  */
-static VkResult
-pvr_xfb_pg_store(struct pvr_cmd_buffer *cmd_buffer, bool add_count, bool available)
+static VkResult pvr_xfb_pg_store(struct pvr_cmd_buffer *cmd_buffer,
+                                 bool add_count,
+                                 bool available)
 {
    struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
    const struct pvr_query_pool *pool = xfb_state->pg.pool;
@@ -1585,11 +1590,11 @@ pvr_xfb_pg_store(struct pvr_cmd_buffer *cmd_buffer, bool add_count, bool availab
    };
    const struct pdsc_st32_src0 result_st =
       pvr_xfb_pg_st32(p, PVR_XFB_PG_STORE_REF_ID_RESULT_ST_SRC0, 2, result_addr);
-   const struct pdsc_st32_src0 availability_st = pvr_xfb_pg_st32(
-      p,
-      PVR_XFB_PG_STORE_REF_ID_AVAILABILITY_ST_SRC0,
-      1,
-      pvr_xfb_pg_availability_addr(pool, query));
+   const struct pdsc_st32_src0 availability_st =
+      pvr_xfb_pg_st32(p,
+                      PVR_XFB_PG_STORE_REF_ID_AVAILABILITY_ST_SRC0,
+                      1,
+                      pvr_xfb_pg_availability_addr(pool, query));
 
    const pdsc_patch patches[] = {
       { .patch_id = PVR_XFB_PG_STORE_PATCH_ID_RESULT_LD_SRC0,
@@ -1600,7 +1605,11 @@ pvr_xfb_pg_store(struct pvr_cmd_buffer *cmd_buffer, bool add_count, bool availab
         .value = available ? pdsc_st32_src0_pack(p, &availability_st) : 0 },
    };
 
-   result = pvr_xfb_upload_state_program(cmd_buffer, p, patches, ARRAY_SIZE(patches), &info);
+   result = pvr_xfb_upload_state_program(cmd_buffer,
+                                         p,
+                                         patches,
+                                         ARRAY_SIZE(patches),
+                                         &info);
    if (result != VK_SUCCESS)
       return result;
 
@@ -1630,8 +1639,11 @@ pvr_xfb_pg_count_program(struct pvr_cmd_buffer *cmd_buffer,
            .value = pdsc_stm_src3_pack(p, &src3) },
       };
 
-      VkResult result =
-         pvr_xfb_upload_state_program(cmd_buffer, p, patches, ARRAY_SIZE(patches), info);
+      VkResult result = pvr_xfb_upload_state_program(cmd_buffer,
+                                                     p,
+                                                     patches,
+                                                     ARRAY_SIZE(patches),
+                                                     info);
       if (result != VK_SUCCESS)
          return result;
    }

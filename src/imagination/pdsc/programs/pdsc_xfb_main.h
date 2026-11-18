@@ -83,12 +83,11 @@ pdsc_xfb_main_runtime_gen(void *mem_ctx,
                                       PDSC_TYPE_IMM,
                                       PVR_XFB_MAIN_PATCH_ID_STM_SRC2_CONST_0 +
                                          total_varyings);
-      pdsc_ref count_src3_value =
-         pdsc_alloc_const64(p,
-                            "count_src3_value",
-                            PDSC_TYPE_IMM,
-                            PVR_XFB_MAIN_PATCH_ID_STM_SRC2_CONST_0 +
-                               total_varyings + 1);
+      pdsc_ref count_src3_value = pdsc_alloc_const64(
+         p,
+         "count_src3_value",
+         PDSC_TYPE_IMM,
+         PVR_XFB_MAIN_PATCH_ID_STM_SRC2_CONST_0 + total_varyings + 1);
       count_src3 = pdsc_alloc_temp64_array(p, "count_src3", 1);
       pdsc_mov64(p, count_src3, count_src3_value);
    }

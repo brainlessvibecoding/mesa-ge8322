@@ -244,6 +244,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_pipeline_creation_feedback = true,
       .EXT_pipeline_robustness = true,
       .EXT_primitive_topology_list_restart = true,
+      .EXT_primitives_generated_query = true,
       .EXT_private_data = true,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
@@ -642,6 +643,13 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_primitive_topology_list_restart */
       .primitiveTopologyListRestart = true,
+
+      /* VK_EXT_primitives_generated_query: an STM of its own counts the
+       * primitives, also without transform feedback.
+       */
+      .primitivesGeneratedQuery = true,
+      .primitivesGeneratedQueryWithRasterizerDiscard = true,
+      .primitivesGeneratedQueryWithNonZeroStreams = false,
 
       /* VK_EXT_rasterization_order_attachment_access */
       .rasterizationOrderColorAttachmentAccess = true,

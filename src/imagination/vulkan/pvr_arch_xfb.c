@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -507,6 +508,10 @@ static VkResult pvr_pds_xfb_ptemp_buffer_init(
    return result;
 }
 
+static struct pdsc_stm_src2 pvr_xfb_pg_stm_src2(void);
+static struct pdsc_stm_src3
+pvr_xfb_pg_stm_src3(const struct pvr_cmd_buffer *cmd_buffer);
+
 static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
 {   struct pvr_xfb_program_input xfb_config = { 0 };
    struct pvr_pds_xfb_init_program_input init_input = { 0 };
@@ -543,11 +548,20 @@ static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
    for (uint32_t g = 0; g < xfb_shader_state->buffer_group_count; g++)
       group_varying_counts[g] = xfb_shader_state->group_varying_count[g];
 
+   /* The count of a primitives generated query takes three constants after
+    * those of the varyings; with no room left, transform feedback goes on
+    * without it.
+    */
+   const bool pg_count =
+      cmd_buffer->state.xfb_state.pg.pool != NULL &&
+      xfb_config.varying_count + 3 <= PVR_XFB_MAX_TOTAL_VARYINGS;
+
    xfb_main_prog =
       pdsc_xfb_main_runtime_gen(NULL,
                                 0,
                                 xfb_shader_state->buffer_group_count,
-                                group_varying_counts);
+                                group_varying_counts,
+                                pg_count);
 
    program_pds_upload->temp_size = pdsc_program_temps_used(xfb_main_prog);
 
@@ -566,6 +580,17 @@ static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
    }
 
    pdsc_patch_xfb_main(xfb_main_prog, NULL, xfb_config.varying_count, stm_src2);
+
+   if (pg_count) {
+      const struct pdsc_stm_src2 pg_src2 = pvr_xfb_pg_stm_src2();
+      const struct pdsc_stm_src3 pg_src3 = pvr_xfb_pg_stm_src3(cmd_buffer);
+
+      pdsc_patch_xfb_main_pg(xfb_main_prog,
+                             NULL,
+                             xfb_config.varying_count,
+                             &pg_src2,
+                             &pg_src3);
+   }
 
    result = pvr_arch_cmd_buffer_upload_pds(
       cmd_buffer,
@@ -1213,4 +1238,349 @@ void PVR_PER_ARCH(xfb_query_pool_end)(struct pvr_cmd_buffer *cmd_buffer,
       return;
 
    pvr_arch_set_xfb_main_program_ppp_state(cmd_buffer);
+}
+
+/* Primitives generated queries: an STM of their own counts the primitives in
+ * persistent temps for a graphics sub command (pdsc_xfb_pg.h), whether
+ * transform feedback is active or not. The count is set up at the first draw
+ * of a sub command and added to the query's result at its end, and at the end
+ * of the query.
+ */
+
+static_assert(PVR_XFB_PG_PTEMP_SRC1 + 2U <= 32U,
+              "the count's persistent temps fit");
+
+static struct pdsc_stm_src2 pvr_xfb_pg_stm_src2(void)
+{
+   /* One dword of each vertex, to the same place every time. */
+   return (struct pdsc_stm_src2){
+      .vioff = 0,
+      .dmasize = 1,
+      .vooff = 0,
+   };
+}
+
+static struct pdsc_stm_src3
+pvr_xfb_pg_stm_src3(const struct pvr_cmd_buffer *cmd_buffer)
+{
+   const uint32_t vertices = pvr_get_output_primitive_vertex_count(
+      pvr_arch_cmd_buffer_raster_topology(cmd_buffer));
+
+   return (struct pdsc_stm_src3){
+      .primtype = (enum pdsc_primtype)vertices,
+      .vosize = 0,
+      .eop = true,
+      /* A limit that is never reached: every primitive is written. */
+      .limit = BITFIELD64_MASK(40) & ~UINT64_C(3),
+   };
+}
+
+static VkResult pvr_xfb_pg_upload(struct pvr_cmd_buffer *cmd_buffer,
+                                  pdsc_program *p,
+                                  const pdsc_patch *patches,
+                                  uint32_t patch_count,
+                                  struct pvr_program_info *info)
+{
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&cmd_buffer->device->pdevice->dev_info);
+   VkResult result;
+
+   pdsc_patch_program(p, patch_count, patches, NULL);
+
+   info->temp_size = pdsc_program_temps_used(p);
+
+   result = pvr_arch_cmd_buffer_upload_pds(
+      cmd_buffer,
+      pdsc_program_data(p),
+      pdsc_program_data_size(p) / sizeof(uint32_t),
+      ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE,
+      pdsc_program_code(p),
+      pdsc_program_code_size(p) / sizeof(uint32_t),
+      ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE,
+      cache_line_size,
+      &info->pds_program);
+   ralloc_free(p);
+
+   return result;
+}
+
+static pvr_dev_addr_t pvr_xfb_pg_result_addr(const struct pvr_query_pool *pool,
+                                             uint32_t query)
+{
+   return PVR_DEV_ADDR_OFFSET(pool->result_buffer->dev_addr,
+                              pool->result_elem_stride * query);
+}
+
+static pvr_dev_addr_t
+pvr_xfb_pg_availability_addr(const struct pvr_query_pool *pool, uint32_t query)
+{
+   return PVR_DEV_ADDR_OFFSET(pool->availability_buffer->dev_addr,
+                              query * sizeof(uint32_t));
+}
+
+static struct pdsc_st32_src0 pvr_xfb_pg_st32(pdsc_program *p,
+                                             uint32_t ref_id,
+                                             uint32_t count4,
+                                             pvr_dev_addr_t addr)
+{
+   return (struct pdsc_st32_src0){
+      .cmode = PDSC_CMODE_ST_WRITE_THROUGH,
+      .slcmode = PDSC_SLC_MODE_ST_WRITE_THROUGH,
+      .ccpri = 0,
+      .ccslc = PDSC_CCSLC_ST_LAZY_WRITE_BACK,
+      .ccmcu = PDSC_CCMCU_ST_LAZY_WRITE_BACK,
+      .count4 = count4,
+      .src = pdsc_load_ref(p, ref_id),
+      .dstadd = addr.addr,
+   };
+}
+
+/* Sets the count up; with zero_query also zeroes the query's result and
+ * availability, at its beginning.
+ */
+static VkResult pvr_xfb_pg_init(struct pvr_cmd_buffer *cmd_buffer,
+                                bool zero_query)
+{
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
+   const struct pvr_query_pool *pool = xfb_state->pg.pool;
+   const uint32_t query = xfb_state->pg.query;
+   struct pvr_program_info info;
+   struct pvr_suballoc_bo *scratch;
+   VkResult result;
+
+   /* Where the count's STM writes, never moving on. */
+   result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                               NULL,
+                                               sizeof(uint32_t),
+                                               &scratch);
+   if (result != VK_SUCCESS)
+      return result;
+
+   pdsc_program *p = pdsc_precomp_xfb_pg_init_variant(NULL, 0);
+   pdsc_finalize_program(p);
+
+   const struct pdsc_stm_src0 src0 = {
+      .ptemp_prim_needed_written = pdsc_ref_ptemp64(PVR_XFB_PG_PTEMP_SRC1),
+      .ptemp_address = pdsc_ref_ptemp64(PVR_XFB_PG_PTEMP_SRC0),
+      .address = scratch->dev_addr.addr,
+   };
+   const struct pdsc_st32_src0 result_st = pvr_xfb_pg_st32(
+      p,
+      PVR_XFB_PG_INIT_REF_ID_RESULT_ST_SRC0,
+      2,
+      pvr_xfb_pg_result_addr(pool, query));
+   const struct pdsc_st32_src0 availability_st = pvr_xfb_pg_st32(
+      p,
+      PVR_XFB_PG_INIT_REF_ID_AVAILABILITY_ST_SRC0,
+      1,
+      pvr_xfb_pg_availability_addr(pool, query));
+
+   const pdsc_patch patches[] = {
+      { .patch_id = PVR_XFB_PG_INIT_PATCH_ID_STM_SRC0,
+        .value = pdsc_stm_src0_pack(p, &src0) },
+      { .patch_id = PVR_XFB_PG_INIT_PATCH_ID_RESULT_ST_SRC0,
+        .value = zero_query ? pdsc_st32_src0_pack(p, &result_st) : 0 },
+      { .patch_id = PVR_XFB_PG_INIT_PATCH_ID_AVAILABILITY_ST_SRC0,
+        .value = zero_query ? pdsc_st32_src0_pack(p, &availability_st) : 0 },
+   };
+
+   result = pvr_xfb_pg_upload(cmd_buffer, p, patches, ARRAY_SIZE(patches), &info);
+   if (result != VK_SUCCESS)
+      return result;
+
+   return pvr_arch_emit_xfb_sync_state(cmd_buffer, &info);
+}
+
+/* Adds the count to the query's result where add_count, and marks the query
+ * available where available.
+ */
+static VkResult
+pvr_xfb_pg_store(struct pvr_cmd_buffer *cmd_buffer, bool add_count, bool available)
+{
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
+   const struct pvr_query_pool *pool = xfb_state->pg.pool;
+   const uint32_t query = xfb_state->pg.query;
+   const pvr_dev_addr_t result_addr = pvr_xfb_pg_result_addr(pool, query);
+   struct pvr_program_info info;
+   VkResult result;
+
+   pdsc_program *p = pdsc_precomp_xfb_pg_store_variant(NULL, 0);
+   pdsc_finalize_program(p);
+
+   const struct pdsc_ld64_src0 result_ld = {
+      .slcmode = PDSC_SLC_MODE_LD_CACHED,
+      .ccpri = 0,
+      .ccslc = PDSC_CCSLC_LD_NORMAL,
+      .ccmcu = PDSC_CCMCU_LD_NORMAL,
+      .dest = pdsc_load_ref(p, PVR_XFB_PG_STORE_REF_ID_RESULT_LD_DEST),
+      .cmode = PDSC_CMODE_LD_CACHED,
+      .count8 = 1,
+      .srcadd = result_addr.addr,
+   };
+   const struct pdsc_st32_src0 result_st =
+      pvr_xfb_pg_st32(p, PVR_XFB_PG_STORE_REF_ID_RESULT_ST_SRC0, 2, result_addr);
+   const struct pdsc_st32_src0 availability_st = pvr_xfb_pg_st32(
+      p,
+      PVR_XFB_PG_STORE_REF_ID_AVAILABILITY_ST_SRC0,
+      1,
+      pvr_xfb_pg_availability_addr(pool, query));
+
+   const pdsc_patch patches[] = {
+      { .patch_id = PVR_XFB_PG_STORE_PATCH_ID_RESULT_LD_SRC0,
+        .value = add_count ? pdsc_ld64_src0_pack(p, &result_ld) : 0 },
+      { .patch_id = PVR_XFB_PG_STORE_PATCH_ID_RESULT_ST_SRC0,
+        .value = add_count ? pdsc_st32_src0_pack(p, &result_st) : 0 },
+      { .patch_id = PVR_XFB_PG_STORE_PATCH_ID_AVAILABILITY_ST_SRC0,
+        .value = available ? pdsc_st32_src0_pack(p, &availability_st) : 0 },
+   };
+
+   result = pvr_xfb_pg_upload(cmd_buffer, p, patches, ARRAY_SIZE(patches), &info);
+   if (result != VK_SUCCESS)
+      return result;
+
+   return pvr_arch_emit_xfb_sync_state(cmd_buffer, &info);
+}
+
+/* The program that counts for each primitive while transform feedback is
+ * inactive, for the primitive type of the draw.
+ */
+static VkResult
+pvr_xfb_pg_count_program(struct pvr_cmd_buffer *cmd_buffer,
+                         const struct pvr_program_info **info_out)
+{
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
+   const struct pdsc_stm_src3 src3 = pvr_xfb_pg_stm_src3(cmd_buffer);
+   struct pvr_program_info *info = &xfb_state->pg.count_program[src3.primtype];
+
+   if (!info->pds_program.pvr_bo) {
+      pdsc_program *p = pdsc_precomp_xfb_pg_count_variant(NULL, 0);
+      pdsc_finalize_program(p);
+
+      const struct pdsc_stm_src2 src2 = pvr_xfb_pg_stm_src2();
+      const pdsc_patch patches[] = {
+         { .patch_id = PVR_XFB_PG_COUNT_PATCH_ID_STM_SRC2,
+           .value = pdsc_stm_src2_pack(p, &src2) },
+         { .patch_id = PVR_XFB_PG_COUNT_PATCH_ID_STM_SRC3,
+           .value = pdsc_stm_src3_pack(p, &src3) },
+      };
+
+      VkResult result =
+         pvr_xfb_pg_upload(cmd_buffer, p, patches, ARRAY_SIZE(patches), info);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   *info_out = info;
+   return VK_SUCCESS;
+}
+
+void PVR_PER_ARCH(xfb_pg_query_begin)(struct pvr_cmd_buffer *cmd_buffer,
+                                      struct pvr_query_pool *pool,
+                                      uint32_t query)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &state->xfb_state;
+   VkResult result;
+
+   xfb_state->pg.pool = pool;
+   xfb_state->pg.query = query;
+
+   result = pvr_xfb_pg_init(cmd_buffer, true);
+   if (result != VK_SUCCESS) {
+      pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+      return;
+   }
+
+   /* Outside a graphics sub command the program ran in a geometry job of its
+    * own: the draws set the count up again.
+    */
+   xfb_state->pg.counting =
+      state->current_sub_cmd &&
+      state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS;
+
+   /* Active transform feedback's program counts for the query too. */
+   if (xfb_state->is_active) {
+      result = pvr_setup_xfb_event_program(cmd_buffer);
+      if (result != VK_SUCCESS) {
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+         return;
+      }
+   }
+}
+
+void PVR_PER_ARCH(xfb_pg_query_end)(struct pvr_cmd_buffer *cmd_buffer,
+                                    struct pvr_query_pool *pool,
+                                    uint32_t query)
+{
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
+   VkResult result;
+
+   assert(xfb_state->pg.pool == pool && xfb_state->pg.query == query);
+
+   result = pvr_xfb_pg_store(cmd_buffer, xfb_state->pg.counting, true);
+   if (result != VK_SUCCESS)
+      pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+
+   xfb_state->pg.pool = NULL;
+   xfb_state->pg.counting = false;
+
+   if (xfb_state->is_active) {
+      result = pvr_setup_xfb_event_program(cmd_buffer);
+      if (result != VK_SUCCESS)
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+   }
+}
+
+/* At a draw: sets the count up in a graphics sub command that has not yet. */
+VkResult PVR_PER_ARCH(xfb_pg_validate)(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
+   VkResult result;
+
+   if (!xfb_state->pg.pool || xfb_state->pg.counting)
+      return VK_SUCCESS;
+
+   result = pvr_xfb_pg_init(cmd_buffer, false);
+   if (result != VK_SUCCESS)
+      return result;
+
+   xfb_state->pg.counting = true;
+   return VK_SUCCESS;
+}
+
+/* At the end of a graphics sub command: adds its count to the query's. */
+VkResult PVR_PER_ARCH(xfb_pg_sub_cmd_end)(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
+   VkResult result;
+
+   if (!xfb_state->pg.pool || !xfb_state->pg.counting)
+      return VK_SUCCESS;
+
+   /* Cleared first: the program goes into the sub command that ends. */
+   xfb_state->pg.counting = false;
+
+   result = pvr_xfb_pg_store(cmd_buffer, true, false);
+   return result;
+}
+
+/* The stream out program of a draw with a primitives generated query active
+ * and transform feedback inactive, if so.
+ */
+const struct pvr_program_info *
+PVR_PER_ARCH(xfb_pg_count_program)(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
+   const struct pvr_program_info *info;
+
+   if (!xfb_state->pg.pool || xfb_state->is_active)
+      return NULL;
+
+   if (pvr_xfb_pg_count_program(cmd_buffer, &info) != VK_SUCCESS) {
+      pvr_cmd_buffer_set_error_unwarned(cmd_buffer,
+                                        VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return NULL;
+   }
+
+   return info;
 }

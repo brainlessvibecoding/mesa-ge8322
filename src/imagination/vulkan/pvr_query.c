@@ -53,6 +53,7 @@ static uint32_t pvr_reports_per_query(const struct pvr_query_pool *pool)
    switch (pool->query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
    case VK_QUERY_TYPE_TIMESTAMP:
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
       return 1u;
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
@@ -170,7 +171,9 @@ static VkResult pvr_query_pool_setup(struct pvr_device *device,
    case VK_QUERY_TYPE_TIMESTAMP:
       return pvr_timestamp_query_pool_setup(device, pool);
 
+   /* Primitives generated: one count, kept as a stream query's. */
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
       return pvr_xfb_query_pool_setup(device, pool);
 
    default:
@@ -202,6 +205,7 @@ static inline void pvr_query_pool_cleanup(struct pvr_device *device,
       break;
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
       pvr_xfb_query_pool_cleanup(pool);
       break;
 
@@ -493,6 +497,7 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
          break;
 
       case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+      case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
          pvr_xfb_query_pool_get_result(device, pool, query_idx, reports);
          break;
 

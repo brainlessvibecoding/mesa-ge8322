@@ -3040,6 +3040,11 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
          cmd_buffer->usage_flags &
             VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
 
+      /* A primitives generated query's count ends with the sub command. */
+      result = pvr_arch_xfb_pg_sub_cmd_end(cmd_buffer);
+      if (result != VK_SUCCESS)
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+
       query_indices_size =
          util_dynarray_num_elements(&state->query_indices, char);
 
@@ -7019,6 +7024,12 @@ pvr_raster_topology(const struct pvr_cmd_buffer *const cmd_buffer)
    }
 }
 
+VkPrimitiveTopology PVR_PER_ARCH(cmd_buffer_raster_topology)(
+   const struct pvr_cmd_buffer *cmd_buffer)
+{
+   return pvr_raster_topology(cmd_buffer);
+}
+
 /* Writes the data of a descriptor program, for the shader with the data given
  * and the descriptors bound: the stage gives its push constants.
  */
@@ -9060,17 +9071,16 @@ pvr_has_active_fragment_stage(const struct pvr_cmd_buffer *const cmd_buffer)
 
 static void pvr_setup_stream_out(struct pvr_cmd_buffer *const cmd_buffer,
                                  uint32_t temp_size,
-                                 const struct pvr_pds_upload *pds_program)
+                                 const struct pvr_pds_upload *pds_program,
+                                 bool mem_output)
 {
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
    struct ROGUE_TA_STATE_HEADER *const header = &state->emit_header;
    struct pvr_ppp_state *const ppp_state = &state->ppp_state;
-   const struct pvr_xfb_shader_state *xfb_shader_state =
-      &cmd_buffer->state.gfx_pipeline->shader_state.xfb_shader_state;
    uint32_t stream0, stream1, stream2;
 
    pvr_csb_pack (&stream0, TA_STATE_STREAM_OUT0, stream_out) {
-      if (xfb_shader_state->varying_count > 0)
+      if (mem_output)
          stream_out.stream0_mem_output = true;
       if (pvr_has_active_fragment_stage(cmd_buffer))
          stream_out.stream0_ta_output = true;
@@ -9109,11 +9119,29 @@ void PVR_PER_ARCH(set_xfb_main_program_ppp_state)(
       &cmd_buffer->state.xfb_state.pds_streamout_program;
    struct pvr_pds_upload *pds_program = &streamout_program->pds_program;
    const uint32_t temp_size = streamout_program->temp_size;
+   const struct pvr_xfb_shader_state *xfb_shader_state =
+      &cmd_buffer->state.gfx_pipeline->shader_state.xfb_shader_state;
 
-   if (!cmd_buffer->state.xfb_state.is_active)
+   if (!cmd_buffer->state.xfb_state.is_active) {
+      /* The count of a primitives generated query, by itself. */
+      const struct pvr_program_info *pg_count =
+         pvr_arch_xfb_pg_count_program(cmd_buffer);
+
+      if (pg_count) {
+         pvr_setup_stream_out(cmd_buffer,
+                              pg_count->temp_size,
+                              &pg_count->pds_program,
+                              true);
+      }
+
       return;
+   }
 
-   pvr_setup_stream_out(cmd_buffer, temp_size, pds_program);
+   pvr_setup_stream_out(cmd_buffer,
+                        temp_size,
+                        pds_program,
+                        xfb_shader_state->varying_count > 0 ||
+                           cmd_buffer->state.xfb_state.pg.pool);
 }
 
 static VkResult
@@ -10445,6 +10473,10 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
       return result;
 
    result = pvr_arch_validate_xfb_state(cmd_buffer);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = pvr_arch_xfb_pg_validate(cmd_buffer);
    if (result != VK_SUCCESS)
       return result;
 

@@ -581,6 +581,18 @@ struct pvr_cmd_buffer_xfb_state {
    struct pvr_program_info pds_query_end_program;
 
    struct pvr_query_pool *pool;
+
+   /* The active primitives generated query, if any (pdsc_xfb_pg.h). */
+   struct {
+      struct pvr_query_pool *pool;
+      uint32_t query;
+      /* Whether the count is set up in the current graphics sub command. */
+      bool counting;
+      /* The count program of each primitive type (by vertices, 1 to 3), once
+       * uploaded in the command buffer.
+       */
+      struct pvr_program_info count_program[4];
+   } pg;
 };
 
 struct pvr_cmd_buffer_state {
@@ -1068,6 +1080,11 @@ VkResult PVR_PER_ARCH(emit_xfb_sync_state)(
 #   define pvr_arch_emit_xfb_sync_state PVR_PER_ARCH(emit_xfb_sync_state)
 
 VkResult PVR_PER_ARCH(validate_xfb_state)(struct pvr_cmd_buffer *cmd_buffer);
+
+VkPrimitiveTopology PVR_PER_ARCH(cmd_buffer_raster_topology)(
+   const struct pvr_cmd_buffer *cmd_buffer);
+#   define pvr_arch_cmd_buffer_raster_topology \
+      PVR_PER_ARCH(cmd_buffer_raster_topology)
 
 #   define pvr_arch_validate_xfb_state PVR_PER_ARCH(validate_xfb_state)
 

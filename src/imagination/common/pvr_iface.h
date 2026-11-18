@@ -199,6 +199,10 @@ enum pvr_vdm_ptemp {
 enum pvr_xfb_main_patch_id {
    /** Patch ID for first STM instruction source 2 constant */
    PVR_XFB_MAIN_PATCH_ID_STM_SRC2_CONST_0 = 0,
+
+   /* The sources 2 and 3 of a primitives generated count follow those of the
+    * varyings: PVR_XFB_MAIN_PATCH_ID_STM_SRC2_CONST_0 + varying count, + 1.
+    */
 };
 
 /* PDSC XFB init patch IDs */
@@ -380,6 +384,60 @@ enum pvr_xfb_query_end_ref_id {
 
    /** Ref ID for query availability store source 0 */
    PVR_XFB_QUERY_END_REF_ID_AVAILABILITY_ST_SRC0,
+};
+
+/* PDSC primitives generated count patch IDs */
+enum pvr_xfb_pg_count_patch_id {
+   /** Patch ID for the STM source 2: one dword, not moved on */
+   PVR_XFB_PG_COUNT_PATCH_ID_STM_SRC2,
+
+   /** Patch ID for the STM source 3: primitive type, end of primitive */
+   PVR_XFB_PG_COUNT_PATCH_ID_STM_SRC3,
+};
+
+/* PDSC primitives generated init patch IDs */
+enum pvr_xfb_pg_init_patch_id {
+   /** Patch ID for the STM source 0 the counting persistent temp gets */
+   PVR_XFB_PG_INIT_PATCH_ID_STM_SRC0,
+
+   /** Patch ID for the query result store source 0, 0 to skip it */
+   PVR_XFB_PG_INIT_PATCH_ID_RESULT_ST_SRC0,
+
+   /** Patch ID for the query availability store source 0, 0 to skip it */
+   PVR_XFB_PG_INIT_PATCH_ID_AVAILABILITY_ST_SRC0,
+};
+
+/* PDSC primitives generated init reference IDs */
+enum pvr_xfb_pg_init_ref_id {
+   /** Ref ID for the query result store source 0 */
+   PVR_XFB_PG_INIT_REF_ID_RESULT_ST_SRC0,
+
+   /** Ref ID for the query availability store source 0 */
+   PVR_XFB_PG_INIT_REF_ID_AVAILABILITY_ST_SRC0,
+};
+
+/* PDSC primitives generated store patch IDs */
+enum pvr_xfb_pg_store_patch_id {
+   /** Patch ID for the query result load source 0, 0 to skip the count */
+   PVR_XFB_PG_STORE_PATCH_ID_RESULT_LD_SRC0,
+
+   /** Patch ID for the query result store source 0, 0 to skip the count */
+   PVR_XFB_PG_STORE_PATCH_ID_RESULT_ST_SRC0,
+
+   /** Patch ID for the query availability store source 0, 0 to skip it */
+   PVR_XFB_PG_STORE_PATCH_ID_AVAILABILITY_ST_SRC0,
+};
+
+/* PDSC primitives generated store reference IDs */
+enum pvr_xfb_pg_store_ref_id {
+   /** Ref ID for the query result load destination */
+   PVR_XFB_PG_STORE_REF_ID_RESULT_LD_DEST,
+
+   /** Ref ID for the query result store source 0 */
+   PVR_XFB_PG_STORE_REF_ID_RESULT_ST_SRC0,
+
+   /** Ref ID for the query availability store source 0 */
+   PVR_XFB_PG_STORE_REF_ID_AVAILABILITY_ST_SRC0,
 };
 
 #endif /* PVR_IFACE_H */

@@ -251,6 +251,11 @@ void PVR_PER_ARCH(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       PVR_PER_ARCH(xfb_query_pool_begin)(cmd_buffer, pool, query);
       break;
 
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+      assert(index == 0);
+      PVR_PER_ARCH(xfb_pg_query_begin)(cmd_buffer, pool, query);
+      break;
+
    default:
       UNREACHABLE("unsupported query type");
    }
@@ -274,6 +279,11 @@ void PVR_PER_ARCH(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       assert(index < PVR_XFB_MAX_STREAMS);
       PVR_PER_ARCH(xfb_query_pool_end)(cmd_buffer, pool, query);
+      break;
+
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+      assert(index == 0);
+      PVR_PER_ARCH(xfb_pg_query_end)(cmd_buffer, pool, query);
       break;
 
    default:

@@ -82,6 +82,13 @@
 #define PVR_XFB_MAX_PTEMPS_SETS \
    (PVR_XFB_MAX_BUFFERS * PVR_XFB_PTEMP_ENTRIES_PER_VARYING)
 #define PVR_XFB_MAX_TOTAL_VARYINGS 128U
+/* The 64-bit persistent temps after those of the transform feedback buffers
+ * where a primitives generated query counts: the STM's SRC0 (an address it
+ * writes to without moving it on) and SRC1 (the primitives written and
+ * needed), by 32-bit index.
+ */
+#define PVR_XFB_PG_PTEMP_SRC0 (PVR_XFB_MAX_PTEMPS_SETS * 2U)
+#define PVR_XFB_PG_PTEMP_SRC1 (PVR_XFB_PG_PTEMP_SRC0 + 2U)
 #define PVR_XFB_MAX_DATA_SIZE 512U
 #define PVR_XFB_MAX_DATA_STRIDE 2048U
 

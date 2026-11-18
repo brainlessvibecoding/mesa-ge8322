@@ -125,5 +125,23 @@ void PVR_PER_ARCH(xfb_query_pool_end)(struct pvr_cmd_buffer *cmd_buffer,
                                       struct pvr_query_pool *pool,
                                       uint32_t query_idx);
 
+void PVR_PER_ARCH(xfb_pg_query_begin)(struct pvr_cmd_buffer *cmd_buffer,
+                                      struct pvr_query_pool *pool,
+                                      uint32_t query);
+
+void PVR_PER_ARCH(xfb_pg_query_end)(struct pvr_cmd_buffer *cmd_buffer,
+                                    struct pvr_query_pool *pool,
+                                    uint32_t query);
+
+VkResult PVR_PER_ARCH(xfb_pg_validate)(struct pvr_cmd_buffer *cmd_buffer);
+#   define pvr_arch_xfb_pg_validate PVR_PER_ARCH(xfb_pg_validate)
+
+VkResult PVR_PER_ARCH(xfb_pg_sub_cmd_end)(struct pvr_cmd_buffer *cmd_buffer);
+#   define pvr_arch_xfb_pg_sub_cmd_end PVR_PER_ARCH(xfb_pg_sub_cmd_end)
+
+const struct pvr_program_info *
+PVR_PER_ARCH(xfb_pg_count_program)(struct pvr_cmd_buffer *cmd_buffer);
+#   define pvr_arch_xfb_pg_count_program PVR_PER_ARCH(xfb_pg_count_program)
+
 #endif /* PVR_PER_ARCH */
 #endif /* PVR_XFB_H */

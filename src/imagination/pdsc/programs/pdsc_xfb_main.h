@@ -24,7 +24,8 @@ static inline pdsc_program *
 pdsc_xfb_main_runtime_gen(void *mem_ctx,
                           enum pdsc_feature features,
                           uint32_t group_count,
-                          const uint32_t *group_varying_counts)
+                          const uint32_t *group_varying_counts,
+                          bool pg_count)
 {
    pdsc_program *p = pdsc_program_create(mem_ctx, features, "xfb_main");
    char buf[64];
@@ -59,6 +60,30 @@ pdsc_xfb_main_runtime_gen(void *mem_ctx,
                             buf,
                             PDSC_TYPE_IMM,
                             PVR_XFB_MAIN_PATCH_ID_STM_SRC2_CONST_0 + i);
+   }
+
+   /* The count of an active primitives generated query (pdsc_xfb_pg.h). */
+   pdsc_ref pg_src0 = pdsc_ref_null();
+   pdsc_ref pg_src1 = pdsc_ref_null();
+   pdsc_ref pg_src2 = pdsc_ref_null();
+   pdsc_ref pg_src3 = pdsc_ref_null();
+   assert(!pg_count || total_varyings + 3 <= PVR_XFB_MAX_TOTAL_VARYINGS);
+   if (pg_count) {
+      pg_src0 = pdsc_decl_ptemp64(p, "pg_src0", PVR_XFB_PG_PTEMP_SRC0, true);
+      pg_src1 = pdsc_decl_ptemp64(p, "pg_src1", PVR_XFB_PG_PTEMP_SRC1, true);
+      pg_src2 = pdsc_alloc_const32(p,
+                                   "pg_src2",
+                                   PDSC_TYPE_IMM,
+                                   PVR_XFB_MAIN_PATCH_ID_STM_SRC2_CONST_0 +
+                                      total_varyings);
+      pdsc_ref pg_src3_value =
+         pdsc_alloc_const64(p,
+                            "pg_src3_value",
+                            PDSC_TYPE_IMM,
+                            PVR_XFB_MAIN_PATCH_ID_STM_SRC2_CONST_0 +
+                               total_varyings + 1);
+      pg_src3 = pdsc_alloc_temp64_array(p, "pg_src3", 1);
+      pdsc_mov64(p, pg_src3, pg_src3_value);
    }
 
    /* Emit STMs for each group */
@@ -103,6 +128,9 @@ pdsc_xfb_main_runtime_gen(void *mem_ctx,
       varying_idx++;
    }
 
+   if (pg_count)
+      pdsc_stm(p, pg_src0, pg_src1, pg_src2, pg_src3);
+
    pdsc_halt(p);
 
    pdsc_finalize_program(p);
@@ -128,6 +156,25 @@ static inline void pdsc_patch_xfb_main(pdsc_program *p,
    }
 
    pdsc_patch_program(p, varying_count, patches, data);
+}
+
+/* Patches the primitives generated count of a main program generated with
+ * pg_count.
+ */
+static inline void pdsc_patch_xfb_main_pg(pdsc_program *p,
+                                          uint32_t *data,
+                                          uint32_t varying_count,
+                                          const struct pdsc_stm_src2 *src2,
+                                          const struct pdsc_stm_src3 *src3)
+{
+   pdsc_patch patches[] = {
+      { .patch_id = PVR_XFB_MAIN_PATCH_ID_STM_SRC2_CONST_0 + varying_count,
+        .value = pdsc_stm_src2_pack(p, src2) },
+      { .patch_id = PVR_XFB_MAIN_PATCH_ID_STM_SRC2_CONST_0 + varying_count + 1,
+        .value = pdsc_stm_src3_pack(p, src3) },
+   };
+
+   pdsc_patch_program(p, ARRAY_SIZE(patches), patches, data);
 }
 
 #undef PVR_XFB_SRC3_EOP_BIT_HI32

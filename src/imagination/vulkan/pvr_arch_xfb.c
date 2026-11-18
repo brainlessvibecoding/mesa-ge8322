@@ -409,16 +409,6 @@ static VkResult pvr_xfb_end(struct pvr_cmd_buffer *cmd_buffer)
    }
 
    result = pvr_arch_emit_xfb_sync_state(cmd_buffer, end_program_info);
-   if (result != VK_SUCCESS)
-      goto out;
-
-   if (state->current_sub_cmd &&
-       state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
-      pvr_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
-                                                   PVR_PIPELINE_STAGE_GEOM_BIT,
-                                                   PVR_PIPELINE_STAGE_GEOM_BIT,
-                                                   false);
-   }
 
 out:
    ralloc_free(end_prog);
@@ -1014,8 +1004,6 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_cmd_buffer_xfb_state *xfb_state = &state->xfb_state;
-   struct pvr_sub_cmd *prev_sub_cmd = NULL;
-   VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
@@ -1046,45 +1034,13 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
    xfb_state->is_active = false;
 
    /* The end program takes the counts that the draws left in the persistent
-    * temps, which a geometry job does not hand on to the next: it runs before
-    * the render is kicked, and kicks it itself.
+    * temps, in the render they ran in. The render goes on: what the
+    * transform feedback buffers hold is for later commands after a pipeline
+    * barrier, which waits for the geometry work as any does, and a render of
+    * several layers that the end kicked would go on in its first layer only.
     */
-   if (state->gfx_pipeline->shader_state.xfb_shader_state.varying_count) {
+   if (state->gfx_pipeline->shader_state.xfb_shader_state.varying_count)
       pvr_xfb_end(cmd_buffer);
-      return;
-   }
-
-   if (cmd_buffer->state.current_sub_cmd) {
-      if (cmd_buffer->state.current_sub_cmd->type ==
-          PVR_SUB_CMD_TYPE_GRAPHICS) {
-         /* Kick render. */
-         cmd_buffer->state.current_sub_cmd->gfx.barrier_store = true;
-      }
-
-      prev_sub_cmd = cmd_buffer->state.current_sub_cmd;
-
-      result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
-      if (result != VK_SUCCESS)
-         return;
-   }
-
-   if (prev_sub_cmd) {
-      result =
-         pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, prev_sub_cmd->type);
-      assert(result == VK_SUCCESS);
-
-      if (prev_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
-         cmd_buffer->state.current_sub_cmd->gfx.dr_info =
-            prev_sub_cmd->gfx.dr_info;
-         prev_sub_cmd->gfx.dr_info = NULL;
-
-         /* Use existing render setup, but load color attachments from HW
-          * BGOBJ.
-          */
-         cmd_buffer->state.current_sub_cmd->gfx.barrier_load = true;
-         cmd_buffer->state.current_sub_cmd->gfx.barrier_store = false;
-      }
-   }
 }
 
 static void
@@ -1288,18 +1244,124 @@ pvr_xfb_query_store_program_generate(struct pvr_cmd_buffer *cmd_buffer,
    return true;
 }
 
+/* Outside a graphics sub command the state update programs of a query have
+ * nothing to count, and would need a render of their own: the query programs
+ * zero its result and availability at its beginning and make it available at
+ * its end instead.
+ */
+static bool pvr_xfb_in_gfx_sub_cmd(const struct pvr_cmd_buffer *cmd_buffer)
+{
+   const struct pvr_sub_cmd *sub_cmd = cmd_buffer->state.current_sub_cmd;
+
+   return sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS;
+}
+
+static VkResult
+pvr_xfb_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
+                          const struct pvr_query_info *query_info)
+{
+   VkResult result;
+
+   result =
+      pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_EVENT);
+   if (result != VK_SUCCESS)
+      return result;
+
+   cmd_buffer->state.current_sub_cmd->event = (struct pvr_sub_cmd_event){
+      .type = PVR_EVENT_TYPE_BARRIER,
+      .barrier = {
+         .wait_for_stage_mask = PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS,
+         .wait_at_stage_mask = PVR_PIPELINE_STAGE_QUERY_BIT,
+      },
+   };
+
+   result = pvr_arch_add_query_program(cmd_buffer, query_info);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result =
+      pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_EVENT);
+   if (result != VK_SUCCESS)
+      return result;
+
+   cmd_buffer->state.current_sub_cmd->event = (struct pvr_sub_cmd_event){
+      .type = PVR_EVENT_TYPE_BARRIER,
+      .barrier = {
+         .wait_for_stage_mask = PVR_PIPELINE_STAGE_QUERY_BIT,
+         .wait_at_stage_mask = PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS,
+      },
+   };
+
+   return VK_SUCCESS;
+}
+
+static VkResult pvr_xfb_query_reset(struct pvr_cmd_buffer *cmd_buffer,
+                                    struct pvr_query_pool *pool,
+                                    uint32_t query)
+{
+   const struct pvr_query_info query_info = {
+      .type = PVR_QUERY_TYPE_RESET_QUERY_POOL,
+      .reset_query_pool = {
+         .query_pool = pvr_query_pool_to_handle(pool),
+         .first_query = query,
+         .query_count = 1,
+      },
+   };
+
+   return pvr_xfb_add_query_program(cmd_buffer, &query_info);
+}
+
+static VkResult pvr_xfb_query_make_available(struct pvr_cmd_buffer *cmd_buffer,
+                                             struct pvr_query_pool *pool,
+                                             uint32_t query)
+{
+   struct pvr_suballoc_bo *index_bo;
+   VkResult result;
+
+   result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                               &query,
+                                               sizeof(query),
+                                               &index_bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const struct pvr_query_info query_info = {
+      .type = PVR_QUERY_TYPE_AVAILABILITY_WRITE,
+      .availability_write = {
+         .num_query_indices = 1,
+         .index_bo = index_bo,
+         .num_queries = pool->query_count,
+         .availability_bo = pool->availability_buffer,
+      },
+   };
+
+   return pvr_xfb_add_query_program(cmd_buffer, &query_info);
+}
+
 void PVR_PER_ARCH(xfb_query_pool_begin)(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_query_pool *pool,
                                         uint32_t query_idx)
 {
    struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const uint32_t query_pool_index = PVR_QUERY_POOL_INDEX_XFB_STREAM_0;
    VkResult result;
+
+   /* No segment is open outside a render. */
+   if (!pvr_xfb_in_gfx_sub_cmd(cmd_buffer)) {
+      result = pvr_xfb_query_reset(cmd_buffer, pool, query_idx);
+      if (result != VK_SUCCESS) {
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+         return;
+      }
+
+      state->query_pool_indices[query_pool_index] = query_idx;
+      state->query_pools[query_pool_index] = pool;
+      return;
+   }
 
    if (!pvr_xfb_query_begin_program_generate(cmd_buffer, pool, query_idx))
       return;
-
-   const uint32_t query_pool_index = PVR_QUERY_POOL_INDEX_XFB_STREAM_0;
 
    state->query_pool_indices[query_pool_index] = query_idx;
    state->query_pools[query_pool_index] = pool;
@@ -1319,6 +1381,16 @@ void PVR_PER_ARCH(xfb_query_pool_end)(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    VkResult result;
+
+   if (!pvr_xfb_in_gfx_sub_cmd(cmd_buffer)) {
+      state->query_pools[PVR_QUERY_POOL_INDEX_XFB_STREAM_0] = NULL;
+
+      result = pvr_xfb_query_make_available(cmd_buffer, pool, query_idx);
+      if (result != VK_SUCCESS)
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+
+      return;
+   }
 
    if (!pvr_xfb_query_store_program_generate(cmd_buffer, pool, query_idx))
       return;
@@ -1579,18 +1651,18 @@ void PVR_PER_ARCH(xfb_pg_query_begin)(struct pvr_cmd_buffer *cmd_buffer,
    xfb_state->pg.pool = pool;
    xfb_state->pg.query = query;
 
-   result = pvr_xfb_pg_init(cmd_buffer, true);
+   /* Outside a graphics sub command the draws set the count up. */
+   xfb_state->pg.counting = pvr_xfb_in_gfx_sub_cmd(cmd_buffer);
+
+   if (xfb_state->pg.counting)
+      result = pvr_xfb_pg_init(cmd_buffer, true);
+   else
+      result = pvr_xfb_query_reset(cmd_buffer, pool, query);
+
    if (result != VK_SUCCESS) {
       pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
       return;
    }
-
-   /* Outside a graphics sub command the program ran in a geometry job of its
-    * own: the draws set the count up again.
-    */
-   xfb_state->pg.counting =
-      state->current_sub_cmd &&
-      state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS;
 
    /* Active transform feedback's program counts for the query too. */
    if (xfb_state->is_active) {
@@ -1601,9 +1673,7 @@ void PVR_PER_ARCH(xfb_pg_query_begin)(struct pvr_cmd_buffer *cmd_buffer,
       }
    }
 
-   /* Without a pipeline the draw that binds one sets the state. */
-   if (state->gfx_pipeline)
-      pvr_arch_set_xfb_main_program_ppp_state(cmd_buffer);
+   pvr_arch_set_xfb_main_program_ppp_state(cmd_buffer);
 }
 
 void PVR_PER_ARCH(xfb_pg_query_end)(struct pvr_cmd_buffer *cmd_buffer,
@@ -1615,7 +1685,14 @@ void PVR_PER_ARCH(xfb_pg_query_end)(struct pvr_cmd_buffer *cmd_buffer,
 
    assert(xfb_state->pg.pool == pool && xfb_state->pg.query == query);
 
-   result = pvr_xfb_pg_store(cmd_buffer, xfb_state->pg.counting, true);
+   /* Outside a graphics sub command the count has been added at the end of
+    * the last one.
+    */
+   if (pvr_xfb_in_gfx_sub_cmd(cmd_buffer))
+      result = pvr_xfb_pg_store(cmd_buffer, xfb_state->pg.counting, true);
+   else
+      result = pvr_xfb_query_make_available(cmd_buffer, pool, query);
+
    if (result != VK_SUCCESS)
       pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
 
@@ -1630,8 +1707,7 @@ void PVR_PER_ARCH(xfb_pg_query_end)(struct pvr_cmd_buffer *cmd_buffer,
       }
    }
 
-   if (cmd_buffer->state.gfx_pipeline)
-      pvr_arch_set_xfb_main_program_ppp_state(cmd_buffer);
+   pvr_arch_set_xfb_main_program_ppp_state(cmd_buffer);
 }
 
 /* At a draw: sets the count up in a graphics sub command that has not yet. */

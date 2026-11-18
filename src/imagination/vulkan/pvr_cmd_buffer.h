@@ -253,6 +253,12 @@ struct pvr_sub_cmd_gfx {
    bool multiview_enabled;
    bool view_index_wanted;
 
+   /* Whether a program of transform feedback or of a primitives generated
+    * query runs in it: each view sets their view's persistent temp before the
+    * control stream (PVR_XFB_VIEW_PTEMP).
+    */
+   bool xfb_programs;
+
    /* One render per layer of a render of several layers, the layer_count
     * layers being the views, which view_mask does not hold: the sub command
     * draws with vertex shaders that write gl_Layer

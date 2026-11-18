@@ -463,4 +463,10 @@ enum pvr_xfb_suspend_ref_id {
    PVR_XFB_SUSPEND_REF_ID_PTEMPS_ST_SRC0_3,
 };
 
+/* PDSC transform feedback view patch IDs */
+enum pvr_xfb_view_patch_id {
+   /** Patch ID for the value of the view's persistent temp */
+   PVR_XFB_VIEW_PATCH_ID_INDEX,
+};
+
 #endif /* PVR_IFACE_H */

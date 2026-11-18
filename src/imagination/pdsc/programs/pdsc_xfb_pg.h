@@ -11,6 +11,7 @@
 #include "common/pvr_limits.h"
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_internal.h"
+#include "pdsc/programs/pdsc_xfb_view.h"
 #include "util/macros.h"
 
 #include <stdint.h>
@@ -33,6 +34,8 @@ static inline pdsc_program *pdsc_xfb_pg_count_gen(void *mem_ctx,
                                                   enum pdsc_feature features)
 {
    pdsc_program *p = pdsc_program_create(mem_ctx, features, "xfb_pg_count");
+
+   pdsc_xfb_view_guard(p);
 
    DECL_PTEMP64_ALIAS(p, pg_src0, PVR_XFB_PG_PTEMP_SRC0);
    DECL_PTEMP64_ALIAS(p, pg_src1, PVR_XFB_PG_PTEMP_SRC1);
@@ -60,6 +63,8 @@ static inline pdsc_program *pdsc_xfb_pg_init_gen(void *mem_ctx,
                                                  enum pdsc_feature features)
 {
    pdsc_program *p = pdsc_program_create(mem_ctx, features, "xfb_pg_init");
+
+   pdsc_xfb_view_guard(p);
 
    DECL_PTEMP64_ALIAS(p, pg_src0, PVR_XFB_PG_PTEMP_SRC0);
    DECL_PTEMP64_ALIAS(p, pg_src1, PVR_XFB_PG_PTEMP_SRC1);
@@ -112,6 +117,8 @@ static inline pdsc_program *pdsc_xfb_pg_store_gen(void *mem_ctx,
                                                   enum pdsc_feature features)
 {
    pdsc_program *p = pdsc_program_create(mem_ctx, features, "xfb_pg_store");
+
+   pdsc_xfb_view_guard(p);
 
    DECL_PTEMP64_ALIAS(p, pg_src1, PVR_XFB_PG_PTEMP_SRC1);
 

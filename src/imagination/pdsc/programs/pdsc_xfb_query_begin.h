@@ -7,6 +7,7 @@
 #include "common/pvr_iface.h"
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_internal.h"
+#include "pdsc/programs/pdsc_xfb_view.h"
 #include "util/macros.h"
 
 #include <stdio.h>
@@ -16,6 +17,8 @@ static inline pdsc_program *pdsc_xfb_query_begin_gen(void *mem_ctx,
                                                      enum pdsc_feature features)
 {
    pdsc_program *p = pdsc_program_create(mem_ctx, features, "xfb_query_begin");
+
+   pdsc_xfb_view_guard(p);
 
    ALLOC_TEMP64(p, tzero);
    pdsc_limm(p, pdsc_ref_lo32(tzero), pdsc_ref_imm(0));

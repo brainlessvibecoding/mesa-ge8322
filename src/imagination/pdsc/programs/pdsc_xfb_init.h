@@ -7,6 +7,7 @@
 #include "common/pvr_iface.h"
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_internal.h"
+#include "pdsc/programs/pdsc_xfb_view.h"
 #include "pvr_limits.h"
 #include "util/macros.h"
 
@@ -17,6 +18,8 @@ static inline pdsc_program *pdsc_xfb_init_gen(void *mem_ctx,
                                               enum pdsc_feature features)
 {
    pdsc_program *p = pdsc_program_create(mem_ctx, features, "xfb_init");
+
+   pdsc_xfb_view_guard(p);
 
    pdsc_ref so_ptemps64[PVR_XFB_MAX_PTEMPS_SETS];
    char buf[64];

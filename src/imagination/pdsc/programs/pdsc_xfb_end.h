@@ -7,6 +7,7 @@
 #include "common/pvr_iface.h"
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_internal.h"
+#include "pdsc/programs/pdsc_xfb_view.h"
 #include "pvr_limits.h"
 #include "util/macros.h"
 
@@ -17,6 +18,8 @@ static inline pdsc_program *pdsc_xfb_end_gen(void *mem_ctx,
                                              enum pdsc_feature features)
 {
    pdsc_program *p = pdsc_program_create(mem_ctx, features, "xfb_end");
+
+   pdsc_xfb_view_guard(p);
 
    ALLOC_CONST64(p, counter_count, PVR_XFB_END_PATCH_ID_COUNTER_BUFFER_COUNT);
    ALLOC_CONST32(p,

@@ -2833,13 +2833,90 @@ pvr_cmd_buffer_process_deferred_clears(struct pvr_cmd_buffer *cmd_buffer)
    return VK_SUCCESS;
 }
 
+/* The PPP state update that a view of a render with transform feedback or
+ * primitives generated queries runs before the render's control stream: a
+ * state program that sets the view's persistent temp to value.
+ */
+static VkResult pvr_xfb_view_ppp_state(struct pvr_cmd_buffer *cmd_buffer,
+                                       uint32_t value,
+                                       pvr_dev_addr_t *addr,
+                                       uint32_t *word_count)
+{
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&cmd_buffer->device->pdevice->dev_info);
+   struct pvr_suballoc_bo *pvr_bo;
+   struct pvr_pds_upload upload;
+   uint32_t words[3];
+   VkResult result;
+
+   pdsc_program *p = pdsc_precomp_xfb_view_variant(NULL, 0);
+   pdsc_finalize_program(p);
+
+   const pdsc_patch patch = {
+      .patch_id = PVR_XFB_VIEW_PATCH_ID_INDEX,
+      .value = value,
+   };
+   pdsc_patch_program(p, 1, &patch, NULL);
+
+   const uint32_t temp_size = pdsc_program_temps_used(p);
+
+   result = pvr_arch_cmd_buffer_upload_pds(
+      cmd_buffer,
+      pdsc_program_data(p),
+      pdsc_program_data_size(p) / sizeof(uint32_t),
+      ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE,
+      pdsc_program_code(p),
+      pdsc_program_code_size(p) / sizeof(uint32_t),
+      ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE,
+      cache_line_size,
+      &upload);
+   ralloc_free(p);
+   if (result != VK_SUCCESS)
+      return result;
+
+   pvr_csb_pack (&words[0], TA_STATE_HEADER, header) {
+      header.pres_stream_out_program = true;
+   }
+   pvr_csb_pack (&words[1], TA_STATE_STREAM_OUT1, stream_out) {
+      stream_out.sync = true;
+      stream_out.pds_data_size =
+         DIV_ROUND_UP(PVR_DW_TO_BYTES(upload.data_size),
+                      ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE);
+      stream_out.pds_temp_size =
+         DIV_ROUND_UP(PVR_DW_TO_BYTES(temp_size),
+                      ROGUE_TA_STATE_STREAM_OUT1_PDS_TEMP_SIZE_UNIT_SIZE);
+   }
+   pvr_csb_pack (&words[2], TA_STATE_STREAM_OUT2, stream_out) {
+      stream_out.pds_data_addr = PVR_DEV_ADDR(upload.data_offset);
+   }
+
+   result =
+      pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
+                                    cmd_buffer->device->heaps.general_heap,
+                                    sizeof(words),
+                                    &pvr_bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   memcpy(pvr_bo_suballoc_get_map_addr(pvr_bo), words, sizeof(words));
+
+   *addr = pvr_bo->dev_addr;
+   *word_count = ARRAY_SIZE(words);
+
+   return VK_SUCCESS;
+}
+
 /* A state update and a link to the control stream at addr for each view,
- * stride dwords apart in a single allocation of the command buffer.
+ * stride dwords apart in a single allocation of the command buffer. With
+ * xfb_views each view also sets the view's persistent temp of transform
+ * feedback first: to its index where the render is layered, to 0 otherwise.
  */
 static VkResult
 pvr_csb_gfx_build_view_index_ctrl_stream(struct pvr_cmd_buffer *cmd_buffer,
                                          pvr_dev_addr_t addr,
                                          uint32_t view_count,
+                                         bool xfb_views,
+                                         bool layered,
                                          struct pvr_suballoc_bo **bo,
                                          uint32_t *stride)
 {
@@ -2854,6 +2931,9 @@ pvr_csb_gfx_build_view_index_ctrl_stream(struct pvr_cmd_buffer *cmd_buffer,
    const uint32_t view_dwords =
       pvr_cmd_length(VDMCTRL_PDS_STATE0) + pvr_cmd_length(VDMCTRL_PDS_STATE1) +
       pvr_cmd_length(VDMCTRL_PDS_STATE2) +
+      (xfb_views ? pvr_cmd_length(VDMCTRL_PPP_STATE0) +
+                      pvr_cmd_length(VDMCTRL_PPP_STATE1)
+                 : 0) +
       pvr_cmd_length(VDMCTRL_STREAM_LINK0) +
       pvr_cmd_length(VDMCTRL_STREAM_LINK1);
    uint32_t *stream;
@@ -2897,6 +2977,29 @@ pvr_csb_gfx_build_view_index_ctrl_stream(struct pvr_cmd_buffer *cmd_buffer,
          state_update2.pds_code_addr.addr = code_addr;
       }
       stream += pvr_cmd_length(VDMCTRL_PDS_STATE2);
+
+      if (xfb_views) {
+         pvr_dev_addr_t ppp_addr;
+         uint32_t word_count;
+
+         result = pvr_xfb_view_ppp_state(cmd_buffer,
+                                         layered ? i : 0,
+                                         &ppp_addr,
+                                         &word_count);
+         if (result != VK_SUCCESS)
+            return result;
+
+         pvr_csb_pack (stream, VDMCTRL_PPP_STATE0, state0) {
+            state0.word_count = word_count;
+            state0.addrmsb = ppp_addr;
+         }
+         stream += pvr_cmd_length(VDMCTRL_PPP_STATE0);
+
+         pvr_csb_pack (stream, VDMCTRL_PPP_STATE1, state1) {
+            state1.addrlsb = ppp_addr;
+         }
+         stream += pvr_cmd_length(VDMCTRL_PPP_STATE1);
+      }
 
       pvr_csb_pack (stream, VDMCTRL_STREAM_LINK0, link) {
          link.link_addrmsb = addr;
@@ -3150,11 +3253,19 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
       if (result != VK_SUCCESS)
          return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
 
+      /* The programs of transform feedback and of primitives generated
+       * queries take the view's persistent temp that each view sets.
+       */
+      if (gfx_sub_cmd->xfb_programs)
+         gfx_sub_cmd->view_index_wanted = true;
+
       if (gfx_sub_cmd->view_index_wanted) {
          result = pvr_csb_gfx_build_view_index_ctrl_stream(
             cmd_buffer,
             pvr_csb_get_start_address(&gfx_sub_cmd->control_stream),
             pvr_sub_cmd_gfx_view_end(gfx_sub_cmd),
+            gfx_sub_cmd->xfb_programs,
+            gfx_sub_cmd->layered,
             &gfx_sub_cmd->multiview_ctrl_stream,
             &gfx_sub_cmd->multiview_ctrl_stream_stride);
          if (result != VK_SUCCESS)
@@ -9125,7 +9236,13 @@ void PVR_PER_ARCH(set_xfb_main_program_ppp_state)(
       &cmd_buffer->state.xfb_state.pds_streamout_program;
    struct pvr_pds_upload *pds_program = &streamout_program->pds_program;
    const uint32_t temp_size = streamout_program->temp_size;
-   const struct pvr_xfb_shader_state *xfb_shader_state =
+   const struct pvr_xfb_shader_state *xfb_shader_state;
+
+   /* Without a pipeline the draw that binds one sets the state. */
+   if (!cmd_buffer->state.gfx_pipeline)
+      return;
+
+   xfb_shader_state =
       &cmd_buffer->state.gfx_pipeline->shader_state.xfb_shader_state;
 
    if (!cmd_buffer->state.xfb_state.is_active) {
@@ -9720,6 +9837,9 @@ static VkResult pvr_emit_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
    }
 
    if (header->pres_stream_out_program) {
+      if (ppp_state->stream_out.so2)
+         sub_cmd->xfb_programs = true;
+
       pvr_csb_write_value(buffer_ptr,
                           TA_STATE_STREAM_OUT1,
                           ppp_state->stream_out.so1);
@@ -12528,6 +12648,7 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
          sec_sub_cmd->gfx.job.get_vis_results || state->vis_test_enabled;
       primary_sub_cmd->gfx.view_index_wanted |=
          sec_sub_cmd->gfx.view_index_wanted;
+      primary_sub_cmd->gfx.xfb_programs |= sec_sub_cmd->gfx.xfb_programs;
       primary_sub_cmd->gfx.vertex_uses_smp_reads |=
          sec_sub_cmd->gfx.vertex_uses_smp_reads;
 

@@ -10,6 +10,7 @@
 #include "common/pvr_iface.h"
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_internal.h"
+#include "pdsc/programs/pdsc_xfb_view.h"
 #include "pdsc/pdsc_isa_pack.h"
 #include "pvr_limits.h"
 #include "util/macros.h"
@@ -29,6 +30,9 @@ pdsc_xfb_main_runtime_gen(void *mem_ctx,
                           bool pg_count)
 {
    pdsc_program *p = pdsc_program_create(mem_ctx, features, "xfb_main");
+
+   pdsc_xfb_view_guard(p);
+
    char buf[64];
 
    uint32_t total_varyings = 0;

@@ -355,6 +355,8 @@ static void gather_gs_data(nir_shader *nir, pco_data *data)
 {
    pco_gs_data *gs_data = &data->gs;
 
+   gather_vs_xfb_data(nir, &gs_data->vs);
+
    gs_data->vs.clip_count = nir->info.clip_distance_array_size;
    gs_data->vs.cull_count = nir->info.cull_distance_array_size;
 

@@ -1810,9 +1810,10 @@ pvr_graphics_pipeline_destroy(struct pvr_device *const device,
    vk_free2(&device->vk.alloc, allocator, gfx_pipeline);
 }
 
-/* What a vertex shader's pipeline needs besides its pco data, kept with it in
- * pipeline caches: what transform feedback captures, xfb_info_size bytes of
- * nir_xfb_info after the struct, which the pco data only points to.
+/* What a vertex or geometry shader's pipeline needs besides its pco data,
+ * kept with it in pipeline caches: what transform feedback captures,
+ * xfb_info_size bytes of nir_xfb_info after the struct, which the pco data
+ * only points to.
  */
 struct pvr_vs_shader_extra {
    uint32_t xfb_info_size;
@@ -4297,17 +4298,17 @@ pvr_xfb_output_is_contiguous(const nir_xfb_info *const xfb_info,
 }
 
 static uint32_t
-pvr_xfb_build_varyings(const struct pvr_graphics_pipeline *const gfx_pipeline,
+pvr_xfb_build_varyings(const pco_vs_data *const out_data,
                        const nir_xfb_info *const xfb_info,
                        const uint32_t *const indices,
                        struct pvr_xfb_varying *const varyings)
 {
    const nir_xfb_output_info *const first = &xfb_info->outputs[indices[0]];
-   const pco_range *const vs_varyings = gfx_pipeline->vs_data.vs.varyings;
+   const pco_range *const vs_varyings = out_data->varyings;
    struct pvr_xfb_varying run;
    uint32_t varying_count = 0;
 
-   assert(first->location < ARRAY_SIZE(gfx_pipeline->vs_data.vs.varyings));
+   assert(first->location < ARRAY_SIZE(out_data->varyings));
 
    run = (struct pvr_xfb_varying){
       .register_start =
@@ -4322,7 +4323,7 @@ pvr_xfb_build_varyings(const struct pvr_graphics_pipeline *const gfx_pipeline,
       const nir_xfb_output_info *const out = &xfb_info->outputs[indices[i]];
       uint32_t out_reg_start;
 
-      assert(out->location < ARRAY_SIZE(gfx_pipeline->vs_data.vs.varyings));
+      assert(out->location < ARRAY_SIZE(out_data->varyings));
 
       out_reg_start = vs_varyings[out->location].start + out->component_offset;
 
@@ -4379,7 +4380,11 @@ static VkResult pvr_pipeline_xfb_shader_state_init(
 {
    struct pvr_xfb_shader_state *const pipeline_xfb_state =
       &gfx_pipeline->shader_state.xfb_shader_state;
-   const nir_xfb_info *const xfb_info = gfx_pipeline->vs_data.vs.xfb_info;
+   /* What the last stage before the rasterizer outputs is captured. */
+   const pco_vs_data *const out_data = gfx_pipeline->has_gs
+                                          ? &gfx_pipeline->gs_data.gs.vs
+                                          : &gfx_pipeline->vs_data.vs;
+   const nir_xfb_info *const xfb_info = out_data->xfb_info;
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
    struct pvr_xfb_shader_state new_state = { 0 };
@@ -4413,7 +4418,7 @@ static VkResult pvr_pipeline_xfb_shader_state_init(
 
          pvr_xfb_sort_outputs(xfb_info, sorted_indices);
 
-         new_state.varying_count = pvr_xfb_build_varyings(gfx_pipeline,
+         new_state.varying_count = pvr_xfb_build_varyings(out_data,
                                                           xfb_info,
                                                           sorted_indices,
                                                           new_state.varyings);
@@ -5988,14 +5993,29 @@ pvr_graphics_shaders_compile(struct pvr_device *const device,
    shaders[PVR_GFX_SHADER_VS]->data.vs.xfb_info = NULL;
 
    if (pco_shaders[MESA_SHADER_GEOMETRY]) {
+      const nir_xfb_info *gs_xfb_info =
+         pco_shader_data(pco_shaders[MESA_SHADER_GEOMETRY])->gs.vs.xfb_info;
+      const uint32_t gs_xfb_info_size =
+         gs_xfb_info ? nir_xfb_info_size(gs_xfb_info->output_count) : 0;
+      struct pvr_vs_shader_extra *gs_extra =
+         ralloc_size(shader_mem_ctx, sizeof(*gs_extra) + gs_xfb_info_size);
+      if (!gs_extra)
+         goto err_out_of_memory;
+
+      gs_extra->xfb_info_size = gs_xfb_info_size;
+      if (gs_xfb_info_size)
+         memcpy(gs_extra + 1, gs_xfb_info, gs_xfb_info_size);
+
       shaders[PVR_GFX_SHADER_GS] =
          pvr_shader_create(device,
                            keys[PVR_GFX_SHADER_GS],
                            pco_shaders[MESA_SHADER_GEOMETRY],
-                           NULL,
-                           0);
+                           gs_extra,
+                           sizeof(*gs_extra) + gs_xfb_info_size);
       if (!shaders[PVR_GFX_SHADER_GS])
          goto err_out_of_memory;
+
+      shaders[PVR_GFX_SHADER_GS]->data.gs.vs.xfb_info = NULL;
    }
 
    if (*fs) {
@@ -6076,6 +6096,7 @@ err_out_of_memory:
 
 out:
    ralloc_free(shader_data[MESA_SHADER_VERTEX].vs.xfb_info);
+   ralloc_free(shader_data[MESA_SHADER_GEOMETRY].gs.vs.xfb_info);
    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage)
       pvr_pipeline_destroy_shader_data(&shader_data[stage]);
    for (unsigned t = 0; t < PVR_TESS_COUNT; t++)
@@ -6365,22 +6386,27 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    }
 
    if (shaders[PVR_GFX_SHADER_GS]) {
-      result = pvr_geometry_state_init(device,
-                                       allocator,
-                                       gfx_pipeline,
-                                       shaders[PVR_GFX_SHADER_GS]);
+      const struct pvr_shader *gs = shaders[PVR_GFX_SHADER_GS];
+      const struct pvr_vs_shader_extra *gs_extra = gs->extra;
+
+      result = pvr_geometry_state_init(device, allocator, gfx_pipeline, gs);
       if (result != VK_SUCCESS)
          goto err_free_vertex_bo;
+
+      assert(gs->extra_size == sizeof(*gs_extra) + gs_extra->xfb_info_size);
+      gfx_pipeline->gs_data.gs.vs.xfb_info =
+         pvr_vs_shader_extra_xfb_info(gs_extra);
    }
 
    result = pvr_pipeline_xfb_shader_state_init(device, gfx_pipeline, allocator);
    if (result != VK_SUCCESS)
       goto err_free_vertex_bo;
 
-   /* It pointed into the cached vertex shader, which the pipeline does not
-    * keep.
+   /* They pointed into the cached vertex and geometry shaders, which the
+    * pipeline does not keep.
     */
    gfx_pipeline->vs_data.vs.xfb_info = NULL;
+   gfx_pipeline->gs_data.gs.vs.xfb_info = NULL;
 
    if (fs) {
       result = pvr_fragment_state_init(device,

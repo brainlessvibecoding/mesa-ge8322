@@ -84,9 +84,9 @@ static VkResult pvr_create_xfb_streamout_program_config(
       &pipeline->shader_state.xfb_shader_state;
    const VkAllocationCallbacks *const allocator = &cmd_buffer->device->vk.alloc;
    struct pvr_xfb_binding *xfb_bindings;
-   struct vk_dynamic_graphics_state *const dynamic_state =
-      &cmd_buffer->vk.dynamic_graphics_state;
-   const VkPrimitiveTopology topology = dynamic_state->ia.primitive_topology;
+   /* The primitives of the last stage before the rasterizer are captured. */
+   const VkPrimitiveTopology topology =
+      pvr_arch_cmd_buffer_raster_topology(cmd_buffer);
 
    input_config->primitive_type =
       pvr_get_output_primitive_vertex_count(topology);
@@ -208,10 +208,8 @@ pvr_setup_end_program_config(struct pvr_cmd_buffer *cmd_buffer,
       cmd_buffer->state.gfx_pipeline;
    const struct pvr_xfb_shader_state *xfb_shader_state =
       &pipeline->shader_state.xfb_shader_state;
-   struct vk_dynamic_graphics_state *const dynamic_state =
-      &cmd_buffer->vk.dynamic_graphics_state;
    const uint32_t prim_vert_count = pvr_get_output_primitive_vertex_count(
-      dynamic_state->ia.primitive_topology);
+      pvr_arch_cmd_buffer_raster_topology(cmd_buffer));
 
    if (xfb_state->counter_buffer_count) {
       input->counter_buffer_count = xfb_state->counter_buffer_count;
@@ -870,8 +868,6 @@ VkResult PVR_PER_ARCH(validate_xfb_state)(struct pvr_cmd_buffer *cmd_buffer)
    const struct pvr_graphics_pipeline *pipeline =
       cmd_buffer->state.gfx_pipeline;
    const struct pvr_xfb_shader_state *xfb_shader_state;
-   struct vk_dynamic_graphics_state *const dynamic_state =
-      &cmd_buffer->vk.dynamic_graphics_state;
    uint32_t output_primitive_vertex_count;
    VkResult result;
 
@@ -897,7 +893,7 @@ VkResult PVR_PER_ARCH(validate_xfb_state)(struct pvr_cmd_buffer *cmd_buffer)
    }
 
    output_primitive_vertex_count = pvr_get_output_primitive_vertex_count(
-      dynamic_state->ia.primitive_topology);
+      pvr_arch_cmd_buffer_raster_topology(cmd_buffer));
 
    /* Topology may be unset at Begin; rebuild with the real primitive type. */
    if (xfb_state->output_primitive_vertex_count !=
@@ -1003,7 +999,7 @@ void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
       xfb_state->is_active = true;
       xfb_state->output_primitive_vertex_count =
          pvr_get_output_primitive_vertex_count(
-            cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology);
+            pvr_arch_cmd_buffer_raster_topology(cmd_buffer));
       pvr_xfb_start(cmd_buffer);
    }
 }

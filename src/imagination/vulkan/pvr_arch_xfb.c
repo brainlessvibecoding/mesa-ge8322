@@ -1244,7 +1244,8 @@ void PVR_PER_ARCH(xfb_query_pool_end)(struct pvr_cmd_buffer *cmd_buffer,
  * persistent temps for a graphics sub command (pdsc_xfb_pg.h), whether
  * transform feedback is active or not. The count is set up at the first draw
  * of a sub command and added to the query's result at its end, and at the end
- * of the query.
+ * of the query. These programs run as sync state updates, which leave the
+ * stream out state cleared: the draws' program is set again after each.
  */
 
 static_assert(PVR_XFB_PG_PTEMP_SRC1 + 2U <= 32U,
@@ -1506,6 +1507,10 @@ void PVR_PER_ARCH(xfb_pg_query_begin)(struct pvr_cmd_buffer *cmd_buffer,
          return;
       }
    }
+
+   /* Without a pipeline the draw that binds one sets the state. */
+   if (state->gfx_pipeline)
+      pvr_arch_set_xfb_main_program_ppp_state(cmd_buffer);
 }
 
 void PVR_PER_ARCH(xfb_pg_query_end)(struct pvr_cmd_buffer *cmd_buffer,
@@ -1526,9 +1531,14 @@ void PVR_PER_ARCH(xfb_pg_query_end)(struct pvr_cmd_buffer *cmd_buffer,
 
    if (xfb_state->is_active) {
       result = pvr_setup_xfb_event_program(cmd_buffer);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
          pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+         return;
+      }
    }
+
+   if (cmd_buffer->state.gfx_pipeline)
+      pvr_arch_set_xfb_main_program_ppp_state(cmd_buffer);
 }
 
 /* At a draw: sets the count up in a graphics sub command that has not yet. */
@@ -1545,6 +1555,8 @@ VkResult PVR_PER_ARCH(xfb_pg_validate)(struct pvr_cmd_buffer *cmd_buffer)
       return result;
 
    xfb_state->pg.counting = true;
+   pvr_arch_set_xfb_main_program_ppp_state(cmd_buffer);
+
    return VK_SUCCESS;
 }
 

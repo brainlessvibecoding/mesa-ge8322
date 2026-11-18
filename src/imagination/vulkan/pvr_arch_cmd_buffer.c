@@ -11925,6 +11925,7 @@ pvr_update_indirect_draw_byte_count_ext(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
    struct pvr_ppp_state *const ppp_state = &state->ppp_state;
    uint32_t stream0, stream1, stream2;
+   pdsc_program *draw_prog = NULL;
    pdsc_program **draw_program;
    VkResult result;
 
@@ -11947,7 +11948,7 @@ pvr_update_indirect_draw_byte_count_ext(struct pvr_cmd_buffer *cmd_buffer,
       },
    };
 
-   draw_program = &cmd_buffer->device->pdsc_precomp_programs.xfb_vertex_count;
+   draw_program = &draw_prog;
    *draw_program = pdsc_precomp_xfb_vertex_count_variant(NULL, 0);
    pdsc_finalize_program(*draw_program);
 
@@ -12017,6 +12018,7 @@ pvr_update_indirect_draw_byte_count_ext(struct pvr_cmd_buffer *cmd_buffer,
       ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE,
       cache_line_size,
       &draw_program_info->pds_program);
+   ralloc_free(draw_prog);
    if (result != VK_SUCCESS)
       return result;
 

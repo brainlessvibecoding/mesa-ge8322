@@ -243,13 +243,6 @@ struct pvr_device {
 
       pdsc_program *compute_shader;
       struct pvr_pds_upload compute_shader_code;
-
-      pdsc_program *xfb_init;
-      pdsc_program *xfb_main;
-      pdsc_program *xfb_end;
-      pdsc_program *xfb_vertex_count;
-      pdsc_program *xfb_query_begin;
-      pdsc_program *xfb_query_end;
    } pdsc_precomp_programs;
 
    /* Render states of framebuffers and dynamic renders, by what they are

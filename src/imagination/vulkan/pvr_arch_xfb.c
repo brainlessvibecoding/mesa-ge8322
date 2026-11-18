@@ -262,6 +262,7 @@ static VkResult pvr_xfb_end(struct pvr_cmd_buffer *cmd_buffer)
    struct pvr_pds_xfb_end_program_input end_input = { 0 };
    struct pvr_program_info *end_program_info;
    struct pvr_pds_upload *end_pds_program;
+   pdsc_program *end_prog = NULL;
    pdsc_program **end_program;
    VkResult result;
 
@@ -276,7 +277,7 @@ static VkResult pvr_xfb_end(struct pvr_cmd_buffer *cmd_buffer)
    if (result != VK_SUCCESS)
       return result;
 
-   end_program = &cmd_buffer->device->pdsc_precomp_programs.xfb_end;
+   end_program = &end_prog;
    *end_program = pdsc_precomp_xfb_end_variant(NULL, 0);
    pdsc_finalize_program(*end_program);
 
@@ -421,6 +422,7 @@ static VkResult pvr_xfb_end(struct pvr_cmd_buffer *cmd_buffer)
    }
 
 out:
+   ralloc_free(end_prog);
    vk_free(&cmd_buffer->device->vk.alloc, end_input.data.counter_buffers_addr);
    end_input.data.counter_buffers_addr = NULL;
    return result;
@@ -506,9 +508,7 @@ static VkResult pvr_pds_xfb_ptemp_buffer_init(
 }
 
 static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
-{
-   struct pvr_device *device = cmd_buffer->device;
-   struct pvr_xfb_program_input xfb_config = { 0 };
+{   struct pvr_xfb_program_input xfb_config = { 0 };
    struct pvr_pds_xfb_init_program_input init_input = { 0 };
    struct pvr_program_info *init_pds_upload =
       &cmd_buffer->state.xfb_state.pds_init_program;
@@ -517,6 +517,7 @@ static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
    program_pds_upload->pds_program = (struct pvr_pds_upload){ 0 };
    init_pds_upload->pds_program = (struct pvr_pds_upload){ 0 };
    pdsc_program *xfb_main_prog = NULL;
+   pdsc_program *init_prog = NULL;
    pdsc_program **p;
 
    const struct pvr_device_info *dev_info =
@@ -585,7 +586,7 @@ static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
    if (result != VK_SUCCESS)
       goto out;
 
-   p = &device->pdsc_precomp_programs.xfb_init;
+   p = &init_prog;
    *p = pdsc_precomp_xfb_init_variant(NULL, 0);
    pdsc_finalize_program(*p);
    result = pvr_pds_xfb_ptemp_buffer_init(&init_input, xfb_shader_state, *p);
@@ -723,6 +724,7 @@ static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
       &init_pds_upload->pds_program);
 
 out:
+   ralloc_free(init_prog);
    ralloc_free(xfb_main_prog);
    vk_free(&cmd_buffer->device->vk.alloc, init_input.data.counter_buffers_addr);
    vk_free(&cmd_buffer->device->vk.alloc, init_input.data.varying_info_arr);
@@ -997,12 +999,13 @@ pvr_xfb_query_begin_program_generate(struct pvr_cmd_buffer *cmd_buffer,
    const struct pvr_device_info *dev_info =
       &cmd_buffer->device->pdevice->dev_info;
    const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
+   pdsc_program *query_prog = NULL;
    pdsc_program **query_program;
    VkResult result;
 
    pvr_xfb_query_program_input_init(cmd_buffer, pool, query_idx, &input);
 
-   query_program = &cmd_buffer->device->pdsc_precomp_programs.xfb_query_begin;
+   query_program = &query_prog;
    *query_program = pdsc_precomp_xfb_query_begin_variant(NULL, 0);
    pdsc_finalize_program(*query_program);
 
@@ -1056,6 +1059,7 @@ pvr_xfb_query_begin_program_generate(struct pvr_cmd_buffer *cmd_buffer,
       ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE,
       cache_line_size,
       &pds_query_upload->pds_program);
+   ralloc_free(query_prog);
    if (result != VK_SUCCESS) {
       pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
       return false;
@@ -1075,12 +1079,13 @@ pvr_xfb_query_store_program_generate(struct pvr_cmd_buffer *cmd_buffer,
    const struct pvr_device_info *dev_info =
       &cmd_buffer->device->pdevice->dev_info;
    const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
+   pdsc_program *query_prog = NULL;
    pdsc_program **query_program;
    VkResult result;
 
    pvr_xfb_query_program_input_init(cmd_buffer, pool, query_idx, &input);
 
-   query_program = &cmd_buffer->device->pdsc_precomp_programs.xfb_query_end;
+   query_program = &query_prog;
    *query_program = pdsc_precomp_xfb_query_end_variant(NULL, 0);
    pdsc_finalize_program(*query_program);
 
@@ -1156,6 +1161,7 @@ pvr_xfb_query_store_program_generate(struct pvr_cmd_buffer *cmd_buffer,
       ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE,
       cache_line_size,
       &pds_query_upload->pds_program);
+   ralloc_free(query_prog);
    if (result != VK_SUCCESS) {
       pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
       return false;

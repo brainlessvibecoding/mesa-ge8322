@@ -379,6 +379,9 @@ pvr_occlusion_query_pool_get_result(struct pvr_device *device,
    *count_out = count;
 }
 
+/* The reports of a query, in the order Vulkan gives them: a stream query's
+ * primitives written, then needed.
+ */
 static void
 pvr_xfb_query_pool_get_result(struct pvr_device *device,
                               const struct pvr_query_pool *pool,
@@ -389,12 +392,9 @@ pvr_xfb_query_pool_get_result(struct pvr_device *device,
       pvr_bo_suballoc_get_map_addr(pool->result_buffer);
    uint32_t offset =
       query_idx * pool->result_elem_stride / sizeof(*counter_data);
-   uint64_t result = 0;
 
    for (uint32_t i = 0; i < pool->query_report_count; i++)
-      result += counter_data[offset + i];
-
-   *result_out = result;
+      result_out[i] = counter_data[offset + i];
 }
 
 static VkResult pvr_get_timestamp_results(struct pvr_device *device,
@@ -475,7 +475,9 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
    for (uint32_t i = 0; i < queryCount; i++) {
       const uint32_t query_idx = firstQuery + i;
       bool is_available = pvr_query_is_available(pool, query_idx);
-      uint64_t count;
+      uint64_t reports[2];
+
+      assert(pool->query_report_count <= ARRAY_SIZE(reports));
 
       if (flags & VK_QUERY_RESULT_WAIT_BIT && !is_available) {
          result = pvr_wait_for_available(device, pool, query_idx);
@@ -487,24 +489,30 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
 
       switch (pool->query_type) {
       case VK_QUERY_TYPE_OCCLUSION:
-         pvr_occlusion_query_pool_get_result(device, pool, query_idx, &count);
+         pvr_occlusion_query_pool_get_result(device, pool, query_idx, reports);
          break;
 
       case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
-         pvr_xfb_query_pool_get_result(device, pool, query_idx, &count);
+         pvr_xfb_query_pool_get_result(device, pool, query_idx, reports);
          break;
 
       default:
          UNREACHABLE("Unsupported query type");
       }
 
-      if (is_available || (flags & VK_QUERY_RESULT_PARTIAL_BIT))
-         pvr_write_query_to_buffer(data, flags, 0, count);
-      else
+      if (is_available || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
+         for (uint32_t r = 0; r < pool->query_report_count; r++)
+            pvr_write_query_to_buffer(data, flags, r, reports[r]);
+      } else {
          result = VK_NOT_READY;
+      }
 
-      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
-         pvr_write_query_to_buffer(data, flags, 1, is_available);
+      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
+         pvr_write_query_to_buffer(data,
+                                   flags,
+                                   pool->query_report_count,
+                                   is_available);
+      }
 
       data += stride;
    }

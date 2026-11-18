@@ -1413,11 +1413,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
    /* If there are instructions left with any unused dests that aren't/couldn't
     * be DCEd (e.g. because of side effects), ensure their range ends are setup
-    * to avoid missing overlaps and clobbering regs.
+    * to avoid missing overlaps and clobbering regs. An empty range would
+    * overlap nothing, not even the other dests of the same instruction, which
+    * are written at the same time.
     */
    for (unsigned var = 0; var < num_vars; ++var)
       if (live_ranges[var].start != ~0U && live_ranges[var].end == 0)
-         live_ranges[var].end = live_ranges[var].start;
+         live_ranges[var].end = live_ranges[var].start + 1;
 
    /* Build interference graph from overlapping live ranges: walking the vars
     * in order of their starts, each interferes with the vars still live where

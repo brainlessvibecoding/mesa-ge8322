@@ -731,7 +731,9 @@ VkResult pvr_arch_tess_dispatch(struct pvr_cmd_buffer *cmd_buffer,
    }
 
    struct pvr_private_compute_pipeline pipeline = {
-      .pds_code_offset = prog->pds_prim_code.code_offset,
+      /* The device's compute program, with the kernel's data segment. */
+      .pds_code_offset = cmd_buffer->device->pdsc_precomp_programs
+                            .compute_shader_code.code_offset,
       .pds_data_offset = prog->pds_prim_code.data_offset,
       .pds_data_size_dw = prog->primary_data_size_dw,
       .pds_temps_used = prog->primary_num_temps,

@@ -23,6 +23,10 @@ static inline pdsc_program *pdsc_xfb_init_gen(void *mem_ctx,
 
    ALLOC_CONST64(p, ptemps, PVR_XFB_INIT_PATCH_ID_PTEMP_LD_COUNT);
 
+   DECL_PTEMP64_ALIAS(p, needed_src0, PVR_XFB_NEEDED_PTEMP_SRC0);
+   ALLOC_CONST64(p, needed_src0_value, PVR_XFB_INIT_PATCH_ID_NEEDED_STM_SRC0);
+   pdsc_mov64(p, needed_src0, needed_src0_value);
+
    /* Allocate the ptemp buffers */
    for (uint32_t i = 0; i < ARRAY_SIZE(so_ptemps64); i++) {
       snprintf(buf, sizeof(buf), "so_ptemps64_%u", i * 2);

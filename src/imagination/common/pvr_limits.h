@@ -89,6 +89,11 @@
  */
 #define PVR_XFB_PG_PTEMP_SRC0 (PVR_XFB_MAX_PTEMPS_SETS * 2U)
 #define PVR_XFB_PG_PTEMP_SRC1 (PVR_XFB_PG_PTEMP_SRC0 + 2U)
+/* The 64-bit persistent temp after those where the primitives needed of the
+ * stream are counted: the SRC0 of a test that names the first buffer group's
+ * SRC1 for its counts, by 32-bit index.
+ */
+#define PVR_XFB_NEEDED_PTEMP_SRC0 (PVR_XFB_PG_PTEMP_SRC1 + 2U)
 #define PVR_XFB_MAX_DATA_SIZE 512U
 #define PVR_XFB_MAX_DATA_STRIDE 2048U
 

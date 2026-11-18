@@ -515,6 +515,7 @@ pvr_xfb_pg_stm_src3(const struct pvr_cmd_buffer *cmd_buffer);
 static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
 {   struct pvr_xfb_program_input xfb_config = { 0 };
    struct pvr_pds_xfb_init_program_input init_input = { 0 };
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
    struct pvr_program_info *init_pds_upload =
       &cmd_buffer->state.xfb_state.pds_init_program;
    struct pvr_program_info *program_pds_upload =
@@ -548,19 +549,23 @@ static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
    for (uint32_t g = 0; g < xfb_shader_state->buffer_group_count; g++)
       group_varying_counts[g] = xfb_shader_state->group_varying_count[g];
 
-   /* The count of a primitives generated query takes three constants after
-    * those of the varyings; with no room left, transform feedback goes on
-    * without it.
+   /* The counts of the primitives needed and of a primitives generated query
+    * take three constants after those of the varyings; with no room left,
+    * transform feedback goes on without them.
     */
-   const bool pg_count =
-      cmd_buffer->state.xfb_state.pg.pool != NULL &&
+   const bool count_room =
       xfb_config.varying_count + 3 <= PVR_XFB_MAX_TOTAL_VARYINGS;
+   const bool needed_count =
+      count_room && xfb_shader_state->buffer_group_count > 0;
+   const bool pg_count =
+      count_room && cmd_buffer->state.xfb_state.pg.pool != NULL;
 
    xfb_main_prog =
       pdsc_xfb_main_runtime_gen(NULL,
                                 0,
                                 xfb_shader_state->buffer_group_count,
                                 group_varying_counts,
+                                needed_count,
                                 pg_count);
 
    program_pds_upload->temp_size = pdsc_program_temps_used(xfb_main_prog);
@@ -581,15 +586,15 @@ static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
 
    pdsc_patch_xfb_main(xfb_main_prog, NULL, xfb_config.varying_count, stm_src2);
 
-   if (pg_count) {
-      const struct pdsc_stm_src2 pg_src2 = pvr_xfb_pg_stm_src2();
-      const struct pdsc_stm_src3 pg_src3 = pvr_xfb_pg_stm_src3(cmd_buffer);
+   if (needed_count || pg_count) {
+      const struct pdsc_stm_src2 count_src2 = pvr_xfb_pg_stm_src2();
+      const struct pdsc_stm_src3 count_src3 = pvr_xfb_pg_stm_src3(cmd_buffer);
 
-      pdsc_patch_xfb_main_pg(xfb_main_prog,
-                             NULL,
-                             xfb_config.varying_count,
-                             &pg_src2,
-                             &pg_src3);
+      pdsc_patch_xfb_main_count(xfb_main_prog,
+                                NULL,
+                                xfb_config.varying_count,
+                                &count_src2,
+                                &count_src3);
    }
 
    result = pvr_arch_cmd_buffer_upload_pds(
@@ -695,6 +700,16 @@ static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
       .dstadd = init_input.data.counter_buffer_offsets_addr->addr,
    };
 
+   /* The test that counts the primitives needed writes nothing: no address,
+    * and for its counts the first buffer group's SRC1, the second 64-bit
+    * persistent temp, which the stream queries read.
+    */
+   const struct pdsc_stm_src0 needed_src0 = {
+      .ptemp_prim_needed_written = pdsc_ref_ptemp64(1 * 2),
+      .ptemp_address = pdsc_ref_ptemp64(PVR_XFB_NEEDED_PTEMP_SRC0),
+      .address = 0,
+   };
+
    pdsc_patch patches[] = {
       { .patch_id = PVR_XFB_INIT_PATCH_ID_PTEMP_LD_COUNT,
         .value = init_group_count },
@@ -732,6 +747,9 @@ static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
 
       { .patch_id = PVR_XFB_INIT_PATCH_ID_COUNTER_BUFFER_COUNT,
         .value = init_input.counter_buffer_count },
+
+      { .patch_id = PVR_XFB_INIT_PATCH_ID_NEEDED_STM_SRC0,
+        .value = pdsc_stm_src0_pack(*p, &needed_src0) },
    };
 
    assert((ARRAY_SIZE(patches) < pdsc_program_data_size(*p)));
@@ -747,6 +765,41 @@ static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
       ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE,
       cache_line_size,
       &init_pds_upload->pds_program);
+   if (result != VK_SUCCESS)
+      goto out;
+
+   /* The same program resumes the segment in a later graphics sub command:
+    * the persistent temps as the suspend program stored them where it loads
+    * them from, with no counter buffer to start from or to store.
+    */
+   const pdsc_patch resume_patches[] = {
+      { .patch_id = PVR_XFB_INIT_PATCH_ID_COUNTER_BUFFER_LD_SRC0, .value = 0 },
+      { .patch_id = PVR_XFB_INIT_PATCH_ID_COUNTER_BUFFER_ST_SRC0, .value = 0 },
+      { .patch_id = PVR_XFB_INIT_PATCH_ID_COUNTER_BUFFER_COUNT, .value = 0 },
+   };
+
+   pdsc_patch_program(*p, ARRAY_SIZE(resume_patches), resume_patches, NULL);
+
+   xfb_state->pds_resume_program.temp_size = init_pds_upload->temp_size;
+   result = pvr_arch_cmd_buffer_upload_pds(
+      cmd_buffer,
+      pdsc_program_data(*p),
+      data_size,
+      ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE,
+      pdsc_program_code(*p),
+      code_size,
+      ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE,
+      cache_line_size,
+      &xfb_state->pds_resume_program.pds_program);
+   if (result != VK_SUCCESS)
+      goto out;
+
+   for (uint32_t g = 0; g < ARRAY_SIZE(xfb_state->ptemps_addr); g++) {
+      xfb_state->ptemps_addr[g] =
+         g < init_group_count
+            ? init_input.data.ptemp_memory_buffer_addr_array[g]->dev_addr
+            : PVR_DEV_ADDR_INVALID;
+   }
 
 out:
    ralloc_free(init_prog);
@@ -775,7 +828,10 @@ static VkResult pvr_xfb_start(struct pvr_cmd_buffer *cmd_buffer)
       return result;
    }
 
-   /* Emit the sync state */
+   /* Emit the sync state. Outside a graphics sub command it runs in one of
+    * its own, whose end suspends the segment for the first draw to resume.
+    */
+   xfb_state->suspended = false;
    result = pvr_arch_emit_xfb_sync_state(cmd_buffer, init_program_info);
    if (result != VK_SUCCESS)
       return result;
@@ -784,6 +840,28 @@ static VkResult pvr_xfb_start(struct pvr_cmd_buffer *cmd_buffer)
    pvr_arch_set_xfb_main_program_ppp_state(cmd_buffer);
 
    return VK_SUCCESS;
+}
+
+/* Generates the main program again inside a segment. The resume program
+ * and the persistent temps it loads stay those of the segment, which a
+ * suspended segment has stored there.
+ */
+static VkResult pvr_xfb_update_main_program(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
+   const struct pvr_program_info resume_program =
+      xfb_state->pds_resume_program;
+   pvr_dev_addr_t ptemps_addr[ARRAY_SIZE(xfb_state->ptemps_addr)];
+   VkResult result;
+
+   memcpy(ptemps_addr, xfb_state->ptemps_addr, sizeof(ptemps_addr));
+
+   result = pvr_setup_xfb_event_program(cmd_buffer);
+
+   xfb_state->pds_resume_program = resume_program;
+   memcpy(xfb_state->ptemps_addr, ptemps_addr, sizeof(ptemps_addr));
+
+   return result;
 }
 
 VkResult PVR_PER_ARCH(validate_xfb_state)(struct pvr_cmd_buffer *cmd_buffer)
@@ -804,6 +882,19 @@ VkResult PVR_PER_ARCH(validate_xfb_state)(struct pvr_cmd_buffer *cmd_buffer)
 
    if (!xfb_shader_state->varying_count)
       return VK_SUCCESS;
+
+   /* The first draw of a graphics sub command after one that ended inside
+    * the segment resumes it.
+    */
+   if (xfb_state->suspended) {
+      result = pvr_arch_emit_xfb_sync_state(cmd_buffer,
+                                            &xfb_state->pds_resume_program);
+      if (result != VK_SUCCESS)
+         return result;
+
+      xfb_state->suspended = false;
+      pvr_arch_set_xfb_main_program_ppp_state(cmd_buffer);
+   }
 
    output_primitive_vertex_count = pvr_get_output_primitive_vertex_count(
       dynamic_state->ia.primitive_topology);
@@ -958,6 +1049,15 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
 
    xfb_state->is_active = false;
 
+   /* The end program takes the counts that the draws left in the persistent
+    * temps, which a geometry job does not hand on to the next: it runs before
+    * the render is kicked, and kicks it itself.
+    */
+   if (state->gfx_pipeline->shader_state.xfb_shader_state.varying_count) {
+      pvr_xfb_end(cmd_buffer);
+      return;
+   }
+
    if (cmd_buffer->state.current_sub_cmd) {
       if (cmd_buffer->state.current_sub_cmd->type ==
           PVR_SUB_CMD_TYPE_GRAPHICS) {
@@ -989,9 +1089,6 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
          cmd_buffer->state.current_sub_cmd->gfx.barrier_store = false;
       }
    }
-
-   if (state->gfx_pipeline->shader_state.xfb_shader_state.varying_count)
-      pvr_xfb_end(cmd_buffer);
 }
 
 static void
@@ -1276,7 +1373,7 @@ pvr_xfb_pg_stm_src3(const struct pvr_cmd_buffer *cmd_buffer)
    };
 }
 
-static VkResult pvr_xfb_pg_upload(struct pvr_cmd_buffer *cmd_buffer,
+static VkResult pvr_xfb_upload_state_program(struct pvr_cmd_buffer *cmd_buffer,
                                   pdsc_program *p,
                                   const pdsc_patch *patches,
                                   uint32_t patch_count,
@@ -1385,7 +1482,7 @@ static VkResult pvr_xfb_pg_init(struct pvr_cmd_buffer *cmd_buffer,
         .value = zero_query ? pdsc_st32_src0_pack(p, &availability_st) : 0 },
    };
 
-   result = pvr_xfb_pg_upload(cmd_buffer, p, patches, ARRAY_SIZE(patches), &info);
+   result = pvr_xfb_upload_state_program(cmd_buffer, p, patches, ARRAY_SIZE(patches), &info);
    if (result != VK_SUCCESS)
       return result;
 
@@ -1435,7 +1532,7 @@ pvr_xfb_pg_store(struct pvr_cmd_buffer *cmd_buffer, bool add_count, bool availab
         .value = available ? pdsc_st32_src0_pack(p, &availability_st) : 0 },
    };
 
-   result = pvr_xfb_pg_upload(cmd_buffer, p, patches, ARRAY_SIZE(patches), &info);
+   result = pvr_xfb_upload_state_program(cmd_buffer, p, patches, ARRAY_SIZE(patches), &info);
    if (result != VK_SUCCESS)
       return result;
 
@@ -1466,7 +1563,7 @@ pvr_xfb_pg_count_program(struct pvr_cmd_buffer *cmd_buffer,
       };
 
       VkResult result =
-         pvr_xfb_pg_upload(cmd_buffer, p, patches, ARRAY_SIZE(patches), info);
+         pvr_xfb_upload_state_program(cmd_buffer, p, patches, ARRAY_SIZE(patches), info);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -1501,7 +1598,7 @@ void PVR_PER_ARCH(xfb_pg_query_begin)(struct pvr_cmd_buffer *cmd_buffer,
 
    /* Active transform feedback's program counts for the query too. */
    if (xfb_state->is_active) {
-      result = pvr_setup_xfb_event_program(cmd_buffer);
+      result = pvr_xfb_update_main_program(cmd_buffer);
       if (result != VK_SUCCESS) {
          pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
          return;
@@ -1530,7 +1627,7 @@ void PVR_PER_ARCH(xfb_pg_query_end)(struct pvr_cmd_buffer *cmd_buffer,
    xfb_state->pg.counting = false;
 
    if (xfb_state->is_active) {
-      result = pvr_setup_xfb_event_program(cmd_buffer);
+      result = pvr_xfb_update_main_program(cmd_buffer);
       if (result != VK_SUCCESS) {
          pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
          return;
@@ -1574,6 +1671,61 @@ VkResult PVR_PER_ARCH(xfb_pg_sub_cmd_end)(struct pvr_cmd_buffer *cmd_buffer)
 
    result = pvr_xfb_pg_store(cmd_buffer, true, false);
    return result;
+}
+
+/* At the end of a graphics sub command inside a transform feedback segment:
+ * stores the persistent temps for the next sub command to resume with.
+ */
+VkResult PVR_PER_ARCH(xfb_sub_cmd_end)(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
+   pdsc_patch patches[PVR_XFB_MAX_BUFFERS];
+   struct pvr_program_info info;
+   VkResult result;
+
+   if (!xfb_state->is_active || xfb_state->suspended ||
+       !xfb_state->pds_resume_program.pds_program.pvr_bo) {
+      return VK_SUCCESS;
+   }
+
+   pdsc_program *p = pdsc_precomp_xfb_suspend_variant(NULL, 0);
+   pdsc_finalize_program(p);
+
+   for (uint32_t g = 0; g < ARRAY_SIZE(patches); g++) {
+      const struct pdsc_st32_src0 ptemps_st = {
+         .cmode = PDSC_CMODE_ST_WRITE_THROUGH,
+         .slcmode = PDSC_SLC_MODE_ST_WRITE_THROUGH,
+         .ccpri = 0,
+         .ccslc = PDSC_CCSLC_LD_NORMAL,
+         .ccmcu = PDSC_CCMCU_LD_NORMAL,
+         .count4 = PVR_XFB_PTEMP_ENTRIES_PER_VARYING * 2,
+         .src = pdsc_load_ref(p, PVR_XFB_SUSPEND_REF_ID_PTEMPS_ST_SRC0_0 + g),
+         .dstadd = xfb_state->ptemps_addr[g].addr,
+      };
+
+      patches[g] = (pdsc_patch){
+         .patch_id = PVR_XFB_SUSPEND_PATCH_ID_PTEMPS_ST_SRC0_0 + g,
+         .value = xfb_state->ptemps_addr[g].addr
+                     ? pdsc_st32_src0_pack(p, &ptemps_st)
+                     : 0,
+      };
+   }
+
+   result = pvr_xfb_upload_state_program(cmd_buffer,
+                                         p,
+                                         patches,
+                                         ARRAY_SIZE(patches),
+                                         &info);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = pvr_arch_emit_xfb_sync_state(cmd_buffer, &info);
+   if (result != VK_SUCCESS)
+      return result;
+
+   xfb_state->suspended = true;
+
+   return VK_SUCCESS;
 }
 
 /* The stream out program of a draw with a primitives generated query active

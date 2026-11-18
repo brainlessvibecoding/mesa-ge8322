@@ -234,6 +234,9 @@ enum pvr_xfb_init_patch_id {
 
    /** Patch ID for transform feedback counter buffer count */
    PVR_XFB_INIT_PATCH_ID_COUNTER_BUFFER_COUNT,
+
+   /** Patch ID for the SRC0 of the test that counts the primitives needed */
+   PVR_XFB_INIT_PATCH_ID_NEEDED_STM_SRC0,
 };
 
 /* PDSC XFB init reference IDs */
@@ -438,6 +441,26 @@ enum pvr_xfb_pg_store_ref_id {
 
    /** Ref ID for the query availability store source 0 */
    PVR_XFB_PG_STORE_REF_ID_AVAILABILITY_ST_SRC0,
+};
+
+/* PDSC transform feedback suspend patch IDs */
+enum pvr_xfb_suspend_patch_id {
+   /** Patch IDs for the store source 0 of each buffer group's persistent
+    * temps, 0 to skip it
+    */
+   PVR_XFB_SUSPEND_PATCH_ID_PTEMPS_ST_SRC0_0,
+   PVR_XFB_SUSPEND_PATCH_ID_PTEMPS_ST_SRC0_1,
+   PVR_XFB_SUSPEND_PATCH_ID_PTEMPS_ST_SRC0_2,
+   PVR_XFB_SUSPEND_PATCH_ID_PTEMPS_ST_SRC0_3,
+};
+
+/* PDSC transform feedback suspend reference IDs */
+enum pvr_xfb_suspend_ref_id {
+   /** Ref IDs for the store source 0 of each buffer group's persistent temps */
+   PVR_XFB_SUSPEND_REF_ID_PTEMPS_ST_SRC0_0,
+   PVR_XFB_SUSPEND_REF_ID_PTEMPS_ST_SRC0_1,
+   PVR_XFB_SUSPEND_REF_ID_PTEMPS_ST_SRC0_2,
+   PVR_XFB_SUSPEND_REF_ID_PTEMPS_ST_SRC0_3,
 };
 
 #endif /* PVR_IFACE_H */

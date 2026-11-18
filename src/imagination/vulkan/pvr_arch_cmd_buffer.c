@@ -3040,8 +3040,14 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
          cmd_buffer->usage_flags &
             VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
 
-      /* A primitives generated query's count ends with the sub command. */
+      /* A primitives generated query's count ends with the sub command, and
+       * a transform feedback segment is suspended.
+       */
       result = pvr_arch_xfb_pg_sub_cmd_end(cmd_buffer);
+      if (result != VK_SUCCESS)
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+
+      result = pvr_arch_xfb_sub_cmd_end(cmd_buffer);
       if (result != VK_SUCCESS)
          return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
 

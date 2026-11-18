@@ -580,6 +580,15 @@ struct pvr_cmd_buffer_xfb_state {
    struct pvr_program_info pds_query_begin_program;
    struct pvr_program_info pds_query_end_program;
 
+   /* The init program without counter buffers, which resumes the segment in
+    * a later graphics sub command from the persistent temps that the suspend
+    * program stored at the end of the last one, where it loads them from.
+    */
+   struct pvr_program_info pds_resume_program;
+   pvr_dev_addr_t ptemps_addr[PVR_XFB_MAX_BUFFERS];
+   /* Whether a graphics sub command ended inside the segment. */
+   bool suspended;
+
    struct pvr_query_pool *pool;
 
    /* The active primitives generated query, if any (pdsc_xfb_pg.h). */

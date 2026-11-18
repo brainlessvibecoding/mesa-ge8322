@@ -37,6 +37,7 @@ struct pdsc_precomp_info {
 #include "programs/pdsc_xfb_pg.h"
 #include "programs/pdsc_xfb_query_begin.h"
 #include "programs/pdsc_xfb_query_end.h"
+#include "programs/pdsc_xfb_suspend.h"
 #include "programs/pdsc_xfb_vertex_count.h"
 
 #define PRECOMP(_name, _feature_variants)    \
@@ -57,6 +58,7 @@ static const struct pdsc_precomp_info pdsc_precomp_infos[] = {
    PRECOMP(xfb_pg_store, 0),
    PRECOMP(xfb_query_begin, 0),
    PRECOMP(xfb_query_end, 0),
+   PRECOMP(xfb_suspend, 0),
    PRECOMP(xfb_vertex_count, 0),
 };
 #undef PRECOMP

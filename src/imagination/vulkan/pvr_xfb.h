@@ -139,6 +139,9 @@ VkResult PVR_PER_ARCH(xfb_pg_validate)(struct pvr_cmd_buffer *cmd_buffer);
 VkResult PVR_PER_ARCH(xfb_pg_sub_cmd_end)(struct pvr_cmd_buffer *cmd_buffer);
 #   define pvr_arch_xfb_pg_sub_cmd_end PVR_PER_ARCH(xfb_pg_sub_cmd_end)
 
+VkResult PVR_PER_ARCH(xfb_sub_cmd_end)(struct pvr_cmd_buffer *cmd_buffer);
+#   define pvr_arch_xfb_sub_cmd_end PVR_PER_ARCH(xfb_sub_cmd_end)
+
 const struct pvr_program_info *
 PVR_PER_ARCH(xfb_pg_count_program)(struct pvr_cmd_buffer *cmd_buffer);
 #   define pvr_arch_xfb_pg_count_program PVR_PER_ARCH(xfb_pg_count_program)

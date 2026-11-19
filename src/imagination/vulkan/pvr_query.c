@@ -540,8 +540,9 @@ void pvr_ResetQueryPool(VkDevice _device,
                         uint32_t queryCount)
 {
    VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
+   /* A timestamp pool keeps its availability after its timestamps. */
    uint32_t *availability =
-      pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+      (uint32_t *)pvr_query_pool_availability_map(pool);
 
    memset(availability + firstQuery, 0, sizeof(uint32_t) * queryCount);
 }

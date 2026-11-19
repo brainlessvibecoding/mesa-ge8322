@@ -8134,13 +8134,20 @@ static void pvr_compute_update_kernel(
       args.num_wgs_addr = num_wgs_bo->dev_addr.addr;
    }
 
-   const bool full = pdsc_compute_shader_needs_full(&args);
-   pdsc_program *compute_shader =
-      full ? device->pdsc_precomp_programs.compute_shader
-           : device->pdsc_precomp_programs.compute_shader_fast;
-   const struct pvr_pds_upload *compute_shader_code =
-      full ? &device->pdsc_precomp_programs.compute_shader_code
-           : &device->pdsc_precomp_programs.compute_shader_fast_code;
+   pdsc_program *compute_shader;
+   const struct pvr_pds_upload *compute_shader_code;
+   if (pdsc_compute_shader_needs_full(&args)) {
+      compute_shader = device->pdsc_precomp_programs.compute_shader;
+      compute_shader_code = &device->pdsc_precomp_programs.compute_shader_code;
+   } else if (args.zero_count || args.num_wgs_count) {
+      compute_shader = device->pdsc_precomp_programs.compute_shader_fast_dmas;
+      compute_shader_code =
+         &device->pdsc_precomp_programs.compute_shader_fast_dmas_code;
+   } else {
+      compute_shader = device->pdsc_precomp_programs.compute_shader_fast;
+      compute_shader_code =
+         &device->pdsc_precomp_programs.compute_shader_fast_code;
+   }
 
    /* Upload and patch PDS data segment. */
    struct pvr_pds_upload pds_data_upload;
@@ -8192,9 +8199,17 @@ static void pvr_compute_update_kernel(
    uint32_t coeff_regs = cs_data->common.coeffs + cs_data->common.shareds;
    assert(coeff_regs <= max_coeffs);
 
-   /* Allocation starvation - force one workgroup per cluster. */
-   if (cs_data->cs.global_shmem && work_size > ROGUE_MAX_INSTANCES_PER_TASK)
+   /* Allocation starvation - force one workgroup per cluster. The tasks of a
+    * work group that meet at a barrier have to be resident together, while
+    * the CDM admits as many groups as the common store holds and starts tasks
+    * of all of them: with more than four tasks a group (256 and 512
+    * invocations) that locked the GPU up or ran at half the speed.
+    */
+   if ((cs_data->cs.global_shmem && work_size > ROGUE_MAX_INSTANCES_PER_TASK) ||
+       (cs_data->common.uses.barriers &&
+        work_size > 4U * ROGUE_MAX_INSTANCES_PER_TASK)) {
       coeff_regs = MAX2(coeff_regs, max_coeffs);
+   }
 
    info.usc_common_size =
       DIV_ROUND_UP(PVR_DW_TO_BYTES(coeff_regs),

@@ -17,6 +17,8 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx,
                                       enum pdsc_feature features);
 pdsc_program *pdsc_compute_shader_fast_gen(void *mem_ctx,
                                            enum pdsc_feature features);
+pdsc_program *pdsc_compute_shader_fast_dmas_gen(void *mem_ctx,
+                                                enum pdsc_feature features);
 
 struct pdsc_compute_arguments {
    uint32_t global_base_group[3];
@@ -49,9 +51,10 @@ struct pdsc_compute_arguments {
 };
 
 /* Whether a dispatch needs the program of pdsc_compute_shader_gen() rather
- * than that of pdsc_compute_shader_fast_gen(): under conditional rendering,
- * with a coefficient update shader, memory to zero, the number of work groups,
- * local IDs in coefficients or more than the flat local invocation index.
+ * than a fast one: under conditional rendering, with a coefficient update
+ * shader, local IDs in coefficients or more than the flat local invocation
+ * index. Of the fast ones, pdsc_compute_shader_fast_dmas_gen() also zeroes
+ * memory and writes the number of work groups.
  */
 bool pdsc_compute_shader_needs_full(const struct pdsc_compute_arguments *args);
 

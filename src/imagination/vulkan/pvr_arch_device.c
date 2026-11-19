@@ -792,6 +792,7 @@ pvr_device_finish_pdsc_precomp_programs(struct pvr_device *device)
 
    finish(compute_shader);
    finish(compute_shader_fast);
+   finish(compute_shader_fast_dmas);
 
    pvr_bo_suballoc_free(
       device->pdsc_precomp_programs.set_view_index_code.pvr_bo);
@@ -876,6 +877,7 @@ static VkResult pvr_device_init_pdsc_precomp_programs(struct pvr_device *device)
 
    upload(compute_shader);
    upload(compute_shader_fast);
+   upload(compute_shader_fast_dmas);
 #undef upload
    return result;
 

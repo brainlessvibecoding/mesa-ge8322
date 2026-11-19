@@ -90,20 +90,24 @@ enum pvr_compute_shader_ref_id {
  * local IDs into the coefficients in the coefficient sync task, which runs
  * once for each work group and can run a coefficient update shader, and skips
  * the work under conditional rendering in the compute shader task, which runs
- * once for each instance. The fast one leaves all that out and writes only the
- * work group ID and the flat local invocation index, which the hardware
- * preloads: it needs no temps beyond the preloaded ones, so more of its tasks
- * fit in the PDS at a time, and the instance part, run 32 times a task, is
- * four instructions. A dispatch of 16-invocation groups that needs none of it
- * took 130 ms with the full program where 16.6 ms do.
+ * once for each instance. The fast ones leave all that out (with dmas, the
+ * zeroing and the number of work groups stay) and write only the work group ID
+ * and the flat local invocation index, which the hardware preloads: they need
+ * no temps beyond the preloaded ones, so more of their tasks fit in the PDS at
+ * a time, and the instance part, run 32 times a task, is four instructions. A
+ * dispatch of 16-invocation groups that needs none of it took 130 ms with the
+ * full program where 16.6 ms do.
  */
-static pdsc_program *
-pdsc_compute_shader_build(void *mem_ctx, enum pdsc_feature features, bool full)
+static pdsc_program *pdsc_compute_shader_build(void *mem_ctx,
+                                               enum pdsc_feature features,
+                                               bool full,
+                                               bool dmas)
 {
-   pdsc_program *p =
-      pdsc_program_create(mem_ctx,
-                          features,
-                          full ? "compute_shader" : "compute_shader_fast");
+   pdsc_program *p = pdsc_program_create(mem_ctx,
+                                         features,
+                                         full   ? "compute_shader"
+                                         : dmas ? "compute_shader_fast_dmas"
+                                                : "compute_shader_fast");
 
    /* First four temps in ccs. */
    DECL_TEMP32_ALIAS(p, ccs_wgid_x, PDSC_PRE_TEMP_CCS_WGID_X);
@@ -163,7 +167,7 @@ pdsc_compute_shader_build(void *mem_ctx, enum pdsc_feature features, bool full)
       ALLOC_CONST32(p, base_wgid_y, PVR_COMPUTE_SHADER_ID_CCS_BASE_WGID_Y);
       ALLOC_CONST32(p, base_wgid_z, PVR_COMPUTE_SHADER_ID_CCS_BASE_WGID_Z);
 
-      if (full) {
+      if (full || dmas) {
          /* Zero out coefficients/local/workgroup memory
           * (if requested by the driver).
           */
@@ -389,20 +393,25 @@ pdsc_compute_shader_build(void *mem_ctx, enum pdsc_feature features, bool full)
 
 pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
 {
-   return pdsc_compute_shader_build(mem_ctx, features, true);
+   return pdsc_compute_shader_build(mem_ctx, features, true, true);
 }
 
 pdsc_program *pdsc_compute_shader_fast_gen(void *mem_ctx,
                                            enum pdsc_feature features)
 {
-   return pdsc_compute_shader_build(mem_ctx, features, false);
+   return pdsc_compute_shader_build(mem_ctx, features, false, false);
+}
+
+pdsc_program *pdsc_compute_shader_fast_dmas_gen(void *mem_ctx,
+                                                enum pdsc_feature features)
+{
+   return pdsc_compute_shader_build(mem_ctx, features, false, true);
 }
 
 bool pdsc_compute_shader_needs_full(const struct pdsc_compute_arguments *args)
 {
    return args->cond_render_addr || args->coeff_update_shader_addr ||
-          args->zero_count || args->num_wgs_count || args->ccs_lid_count ||
-          args->cs_lid_count > 1;
+          args->ccs_lid_count || args->cs_lid_count > 1;
 }
 
 void pdsc_patch_compute_shader(pdsc_program *p,

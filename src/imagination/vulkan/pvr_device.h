@@ -248,6 +248,11 @@ struct pvr_device {
        */
       pdsc_program *compute_shader_fast;
       struct pvr_pds_upload compute_shader_fast_code;
+      /* The same with the DMAs that zero memory and write the number of work
+       * groups.
+       */
+      pdsc_program *compute_shader_fast_dmas;
+      struct pvr_pds_upload compute_shader_fast_dmas_code;
    } pdsc_precomp_programs;
 
    /* Render states of framebuffers and dynamic renders, by what they are

@@ -141,7 +141,14 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.format = pCreateInfo->format;
    info.layer_size = plane->layer_size;
 
-   if (image->vk.create_flags & VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) {
+   /* The layers of a 2D or 2D array view of a 3D image are its slices, which
+    * no offset from the image's address reaches in the 3D layout: the view
+    * gives its first slice instead. Such a view of an image created without
+    * VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT is a colour attachment, whose
+    * load samples it.
+    */
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D &&
+       iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D) {
       info.offset = 0;
       info.z_slice = iview->vk.base_array_layer;
    } else if (image->vk.image_type == VK_IMAGE_TYPE_3D

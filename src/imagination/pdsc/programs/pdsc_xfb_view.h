@@ -15,16 +15,21 @@
 #include <assert.h>
 
 static_assert(PVR_XFB_VIEW_PTEMP < 32U, "the view's persistent temp fits");
+static_assert(!(PVR_XFB_VIEW_PTEMP & 1U),
+              "the view's persistent temp starts a 64-bit pair");
 
 /* Ends the program at once in a view of a layered render other than the
- * first, as PVR_XFB_VIEW_PTEMP says.
+ * first, as PVR_XFB_VIEW_PTEMP says. It takes no constant: a main program
+ * that captures 128 dwords has none left. A 32-bit move from a persistent
+ * temp adds a constant 0, a 64-bit one does not; the other half of the pair
+ * is not the view's and is replaced.
  */
 static inline void pdsc_xfb_view_guard(pdsc_program *p)
 {
-   DECL_PTEMP32_ALIAS(p, view, PVR_XFB_VIEW_PTEMP);
+   DECL_PTEMP64_ALIAS(p, view_pair, PVR_XFB_VIEW_PTEMP);
 
    ALLOC_TEMP64(p, view64);
-   pdsc_mov32(p, pdsc_ref_lo32(view64), view);
+   pdsc_mov64(p, view64, view_pair);
    pdsc_limm(p, pdsc_ref_hi32(view64), pdsc_ref_imm(0));
 
    ALLOC_TEMP64(p, vzero);

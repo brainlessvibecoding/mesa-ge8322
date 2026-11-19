@@ -89,7 +89,14 @@ pdsc_xfb_main_runtime_gen(void *mem_ctx,
          PDSC_TYPE_IMM,
          PVR_XFB_MAIN_PATCH_ID_STM_SRC2_CONST_0 + total_varyings + 1);
       count_src3 = pdsc_alloc_temp64_array(p, "count_src3", 1);
-      pdsc_mov64(p, count_src3, count_src3_value);
+
+      /* A move from a constant adds a constant 0; a temp of 0 leaves the
+       * three constants the caller counts with (pvr_arch_xfb.c).
+       */
+      ALLOC_TEMP64(p, zero64);
+      pdsc_limm(p, pdsc_ref_lo32(zero64), pdsc_ref_imm(0));
+      pdsc_limm(p, pdsc_ref_hi32(zero64), pdsc_ref_imm(0));
+      pdsc_add64(p, count_src3, count_src3_value, zero64);
    }
 
    /* Test the room of each buffer group for the primitive first: a group

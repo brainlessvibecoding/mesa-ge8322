@@ -51,6 +51,7 @@ struct pdsc_precomp_info {
 static const struct pdsc_precomp_info pdsc_precomp_infos[] = {
    PRECOMP(set_view_index, 0),
    PRECOMP(compute_shader, 0),
+   PRECOMP(compute_shader_fast, 0),
 
    PRECOMP(xfb_end, 0),
    PRECOMP(xfb_init, 0),

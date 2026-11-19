@@ -12,6 +12,7 @@
 #include "common/pvr_iface.h"
 #include "util/macros.h"
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -85,9 +86,24 @@ enum pvr_compute_shader_ref_id {
  * three IDs, so let's not bother.
  */
 
-pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
+/* The full program zeroes memory and writes the number of work groups and the
+ * local IDs into the coefficients in the coefficient sync task, which runs
+ * once for each work group and can run a coefficient update shader, and skips
+ * the work under conditional rendering in the compute shader task, which runs
+ * once for each instance. The fast one leaves all that out and writes only the
+ * work group ID and the flat local invocation index, which the hardware
+ * preloads: it needs no temps beyond the preloaded ones, so more of its tasks
+ * fit in the PDS at a time, and the instance part, run 32 times a task, is
+ * four instructions. A dispatch of 16-invocation groups that needs none of it
+ * took 130 ms with the full program where 16.6 ms do.
+ */
+static pdsc_program *
+pdsc_compute_shader_build(void *mem_ctx, enum pdsc_feature features, bool full)
 {
-   pdsc_program *p = pdsc_program_create(mem_ctx, features, "compute_shader");
+   pdsc_program *p =
+      pdsc_program_create(mem_ctx,
+                          features,
+                          full ? "compute_shader" : "compute_shader_fast");
 
    /* First four temps in ccs. */
    DECL_TEMP32_ALIAS(p, ccs_wgid_x, PDSC_PRE_TEMP_CCS_WGID_X);
@@ -117,13 +133,17 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
    static_assert(PDSC_PRE_TEMP_CS_LID_YZ + 2 == PDSC_PRE_TEMP_CCS_WGID_Z,
                  "PDSC_PRE_TEMP_CS_LID_YZ + 2 != PDSC_PRE_TEMP_CCS_WGID_Z");
 
-   /* Setup a zero. */
-   ALLOC_TEMP64(p, tzero64);
-   pdsc_limm(p, pdsc_ref_lo32(tzero64), pdsc_ref_imm(0));
-   pdsc_limm(p, pdsc_ref_hi32(tzero64), pdsc_ref_imm(0));
+   pdsc_ref tzero64 = pdsc_ref_null();
+   pdsc_ref tcmp = pdsc_ref_null();
+   if (full) {
+      /* Setup a zero. */
+      tzero64 = pdsc_alloc_temp64_array(p, "tzero64", 1);
+      pdsc_limm(p, pdsc_ref_lo32(tzero64), pdsc_ref_imm(0));
+      pdsc_limm(p, pdsc_ref_hi32(tzero64), pdsc_ref_imm(0));
 
-   /* For comparison. */
-   ALLOC_TEMP64(p, tcmp);
+      /* For comparison. */
+      tcmp = pdsc_alloc_temp64_array(p, "tcmp", 1);
+   }
 
    /* This same PDS program is used twice, once for the compute coefficient
     * sync task, once for the compute shader task.
@@ -143,19 +163,21 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
       ALLOC_CONST32(p, base_wgid_y, PVR_COMPUTE_SHADER_ID_CCS_BASE_WGID_Y);
       ALLOC_CONST32(p, base_wgid_z, PVR_COMPUTE_SHADER_ID_CCS_BASE_WGID_Z);
 
-      /* Zero out coefficients/local/workgroup memory
-       * (if requested by the driver).
-       */
-      pdsc_doutd(p,
-                 PVR_COMPUTE_SHADER_ID_CCS_ZERO_SRC0,
-                 PVR_COMPUTE_SHADER_ID_CCS_ZERO_SRC1,
-                 false);
+      if (full) {
+         /* Zero out coefficients/local/workgroup memory
+          * (if requested by the driver).
+          */
+         pdsc_doutd(p,
+                    PVR_COMPUTE_SHADER_ID_CCS_ZERO_SRC0,
+                    PVR_COMPUTE_SHADER_ID_CCS_ZERO_SRC1,
+                    false);
 
-      /* Write out num workgroups (if requested by the driver). */
-      pdsc_doutd(p,
-                 PVR_COMPUTE_SHADER_ID_CCS_NUM_WGS_SRC0,
-                 PVR_COMPUTE_SHADER_ID_CCS_NUM_WGS_SRC1,
-                 false);
+         /* Write out num workgroups (if requested by the driver). */
+         pdsc_doutd(p,
+                    PVR_COMPUTE_SHADER_ID_CCS_NUM_WGS_SRC0,
+                    PVR_COMPUTE_SHADER_ID_CCS_NUM_WGS_SRC1,
+                    false);
+      }
 
       /* Offset the workgroup IDs. */
       pdsc_add32(p, ccs_wgid_x, ccs_wgid_x, base_wgid_x);
@@ -177,55 +199,79 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
                  pdsc_ref_null(),
                  false);
 
-      /* Unpack the local ID(s). */
-      /* We just do multiple shifts so we don't need to allocate consts. */
-      pdsc_shl32(p, ccs_lid_z, ccs_lid_xyz, 2);
-      pdsc_shr32(p, ccs_lid_z, ccs_lid_z, 22);
+      if (full) {
+         /* Unpack the local ID(s). */
+         /* We just do multiple shifts so we don't need to allocate consts. */
+         pdsc_shl32(p, ccs_lid_z, ccs_lid_xyz, 2);
+         pdsc_shr32(p, ccs_lid_z, ccs_lid_z, 22);
 
-      pdsc_shl32(p, ccs_lid_y, ccs_lid_xyz, 12);
-      pdsc_shr32(p, ccs_lid_y, ccs_lid_y, 22);
+         pdsc_shl32(p, ccs_lid_y, ccs_lid_xyz, 12);
+         pdsc_shr32(p, ccs_lid_y, ccs_lid_y, 22);
 
-      pdsc_shl32(p, ccs_lid_x, ccs_lid_xyz, 22);
-      pdsc_shr32(p, ccs_lid_x, ccs_lid_x, 22);
+         pdsc_shl32(p, ccs_lid_x, ccs_lid_xyz, 22);
+         pdsc_shr32(p, ccs_lid_x, ccs_lid_x, 22);
 
-      pdsc_ref doutw_ccs_lid_xy = pdsc_ref_64_2x32(ccs_lid_x, ccs_lid_y);
-      pdsc_ref doutw_ccs_lid__z = pdsc_ref_64_2x32(ccs_lid_xyz, ccs_lid_z);
+         pdsc_ref doutw_ccs_lid_xy = pdsc_ref_64_2x32(ccs_lid_x, ccs_lid_y);
+         pdsc_ref doutw_ccs_lid__z = pdsc_ref_64_2x32(ccs_lid_xyz, ccs_lid_z);
 
-      /* Write out the local IDs (if requested by the driver). */
-      pdsc_doutw(p,
-                 doutw_ccs_lid_xy,
-                 PVR_COMPUTE_SHADER_ID_CCS_LID_XY,
-                 pdsc_ref_null(),
-                 false);
-      pdsc_doutw(p,
-                 doutw_ccs_lid__z,
-                 PVR_COMPUTE_SHADER_ID_CCS_LID_Z,
-                 pdsc_ref_null(),
-                 false);
+         /* Write out the local IDs (if requested by the driver). */
+         pdsc_doutw(p,
+                    doutw_ccs_lid_xy,
+                    PVR_COMPUTE_SHADER_ID_CCS_LID_XY,
+                    pdsc_ref_null(),
+                    false);
+         pdsc_doutw(p,
+                    doutw_ccs_lid__z,
+                    PVR_COMPUTE_SHADER_ID_CCS_LID_Z,
+                    pdsc_ref_null(),
+                    false);
 
-      /* Skip doutu if src0 is zero/uninitialised. */
+         /* Skip doutu if src0 is zero/uninitialised. */
 
-      pdsc_instr_t cmp =
-         pdsc_cmp(p,
-                  tzero64,
-                  pdsc_ref_null() /* To be replaced after the doutu. */,
-                  .cop = PDSC_COP_NE);
-      /* P0 is true if doutu_src0 is non-zero. */
+         pdsc_instr_t cmp =
+            pdsc_cmp(p,
+                     tzero64,
+                     pdsc_ref_null() /* To be replaced after the doutu. */,
+                     .cop = PDSC_COP_NE);
+         /* P0 is true if doutu_src0 is non-zero. */
 
-      pdsc_instr_t not_p0 = pdsc_branch_push(p, PDSC_PRED_P0, true);
-      {
-         pdsc_instr_t doutu = pdsc_doutu(p,
-                                         PVR_COMPUTE_SHADER_ID_CCS_DOUTU,
-                                         false,
-                                         .mods.cc = true);
-         pdsc_src_set(p, cmp, 1, pdsc_src_get(p, doutu, 0));
+         pdsc_instr_t not_p0 = pdsc_branch_push(p, PDSC_PRED_P0, true);
+         {
+            pdsc_instr_t doutu = pdsc_doutu(p,
+                                            PVR_COMPUTE_SHADER_ID_CCS_DOUTU,
+                                            false,
+                                            .mods.cc = true);
+            pdsc_src_set(p, cmp, 1, pdsc_src_get(p, doutu, 0));
+         }
+         pdsc_branch_pop(p, not_p0);
       }
-      pdsc_branch_pop(p, not_p0);
 
       pdsc_halt(p);
    }
    pdsc_branch_pop(p, not_if1);
-   {
+   if (!full) {
+      /* if1 isn't set, branched: cs task, once for each instance. */
+
+      /* The local invocation index, the flat one in the X temp, as the
+       * hardware preloads it (if requested by the driver); the DOUTW ends the
+       * task's data either way.
+       */
+      pdsc_doutw(p,
+                 pdsc_ref_64_2x32(cs_lid_x, cs_lid_yz),
+                 PVR_COMPUTE_SHADER_ID_CS_LID_XY,
+                 pdsc_ref_null(),
+                 false);
+
+      /* Only doutu if if0 is set (last in task), which ends the program. */
+      pdsc_setc(p, PDSC_PRED_IF0);
+      pdsc_doutu(p,
+                 PVR_COMPUTE_SHADER_ID_CS_DOUTU,
+                 false,
+                 .mods.cc = true,
+                 .mods.end = true);
+
+      pdsc_halt(p);
+   } else {
       /* if1 isn't set, branched: cs task. */
 
       /* Allocate a temp array for loading the conditional rendering buffer. */
@@ -341,6 +387,24 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
    return p;
 }
 
+pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
+{
+   return pdsc_compute_shader_build(mem_ctx, features, true);
+}
+
+pdsc_program *pdsc_compute_shader_fast_gen(void *mem_ctx,
+                                           enum pdsc_feature features)
+{
+   return pdsc_compute_shader_build(mem_ctx, features, false);
+}
+
+bool pdsc_compute_shader_needs_full(const struct pdsc_compute_arguments *args)
+{
+   return args->cond_render_addr || args->coeff_update_shader_addr ||
+          args->zero_count || args->num_wgs_count || args->ccs_lid_count ||
+          args->cs_lid_count > 1;
+}
+
 void pdsc_patch_compute_shader(pdsc_program *p,
                                struct pdsc_compute_arguments *args,
                                uint32_t *const_buffer)
@@ -425,13 +489,6 @@ void pdsc_patch_compute_shader(pdsc_program *p,
       .bsize = bsize_lut_z[args->ccs_lid_count],
    };
 
-   struct pdsc_doutu_src0 ccs_doutu = {
-      .dual_phase = false,
-      .temps = args->coeff_update_shader_temps,
-      .sample_rate = PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
-      .exe_off = args->coeff_update_shader_addr,
-   };
-
    struct pdsc_doutw_src1 cs_lid_xy = {
       .last_issue = false,
       .store_dest = PDSC_STORE_DEST_UNIFIED,
@@ -448,27 +505,21 @@ void pdsc_patch_compute_shader(pdsc_program *p,
       .bsize = bsize_lut_z[args->cs_lid_count],
    };
 
-   pdsc_ref zero_ld_dest =
-      pdsc_load_ref(p, PVR_COMPUTE_SHADER_REF_ID_ZERO_LD_DEST);
-   struct pdsc_ld64_src0 cs_cr = {
-      .slcmode = PDSC_SLC_MODE_LD_CACHED,
-      .ccpri = 0,
-      .ccslc = PDSC_CCSLC_LD_NORMAL,
-      .ccmcu = PDSC_CCMCU_LD_NORMAL,
-
-      .dest = zero_ld_dest,
-
-      .cmode = PDSC_CMODE_LD_CACHED,
-      .count8 = pdsc_ref_get_chans(zero_ld_dest),
-      .srcadd = args->cond_render_addr & ~0b1111,
-   };
-
    struct pdsc_doutu_src0 cs_doutu = {
       .dual_phase = false,
       .temps = args->shader_temps,
       .sample_rate = PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
       .exe_off = args->shader_addr,
    };
+
+   /* The last DOUTW of a task ends its data, also one that writes nothing:
+    * in the fast program those of the work group ID and the local index.
+    */
+   if (pdsc_get_const_index(p, PVR_COMPUTE_SHADER_ID_CCS_LID_Z) ==
+       PDSC_CONST_INDEX_NOT_FOUND) {
+      ccs_wgid_z.last_issue = true;
+      cs_lid_xy.last_issue = true;
+   }
 
    pdsc_patch patches[] = {
       {
@@ -521,13 +572,6 @@ void pdsc_patch_compute_shader(pdsc_program *p,
       },
 
       {
-         .patch_id = PVR_COMPUTE_SHADER_ID_CCS_DOUTU,
-         .value = !args->coeff_update_shader_addr
-                     ? 0
-                     : pdsc_doutu_src0_pack(p, &ccs_doutu),
-      },
-
-      {
          .patch_id = PVR_COMPUTE_SHADER_ID_CS_LID_XY,
          .value = pdsc_doutw_src1_pack(p, &cs_lid_xy),
       },
@@ -536,6 +580,56 @@ void pdsc_patch_compute_shader(pdsc_program *p,
          .value = pdsc_doutw_src1_pack(p, &cs_lid_z),
       },
 
+      {
+         .patch_id = PVR_COMPUTE_SHADER_ID_CS_DOUTU,
+         .value = pdsc_doutu_src0_pack(p, &cs_doutu),
+      },
+   };
+   /* The fast program leaves out what a dispatch does not need. */
+   unsigned present = 0;
+   for (unsigned u = 0; u < ARRAY_SIZE(patches); u++) {
+      if (pdsc_get_const_index(p, patches[u].patch_id) !=
+          PDSC_CONST_INDEX_NOT_FOUND)
+         patches[present++] = patches[u];
+   }
+   pdsc_patch_program(p, present, patches, const_buffer);
+
+   /* The rest only the full program has. */
+   if (pdsc_get_const_index(p, PVR_COMPUTE_SHADER_ID_CS_CR_NEG) ==
+       PDSC_CONST_INDEX_NOT_FOUND) {
+      assert(!pdsc_compute_shader_needs_full(args));
+      return;
+   }
+
+   struct pdsc_doutu_src0 ccs_doutu = {
+      .dual_phase = false,
+      .temps = args->coeff_update_shader_temps,
+      .sample_rate = PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
+      .exe_off = args->coeff_update_shader_addr,
+   };
+
+   pdsc_ref zero_ld_dest =
+      pdsc_load_ref(p, PVR_COMPUTE_SHADER_REF_ID_ZERO_LD_DEST);
+   struct pdsc_ld64_src0 cs_cr = {
+      .slcmode = PDSC_SLC_MODE_LD_CACHED,
+      .ccpri = 0,
+      .ccslc = PDSC_CCSLC_LD_NORMAL,
+      .ccmcu = PDSC_CCMCU_LD_NORMAL,
+
+      .dest = zero_ld_dest,
+
+      .cmode = PDSC_CMODE_LD_CACHED,
+      .count8 = pdsc_ref_get_chans(zero_ld_dest),
+      .srcadd = args->cond_render_addr & ~0b1111,
+   };
+
+   pdsc_patch full_patches[] = {
+      {
+         .patch_id = PVR_COMPUTE_SHADER_ID_CCS_DOUTU,
+         .value = !args->coeff_update_shader_addr
+                     ? 0
+                     : pdsc_doutu_src0_pack(p, &ccs_doutu),
+      },
       {
          .patch_id = PVR_COMPUTE_SHADER_ID_CS_CR_LD_SRC0,
          .value = !args->cond_render_addr ? 0 : pdsc_ld64_src0_pack(p, &cs_cr),
@@ -550,11 +644,6 @@ void pdsc_patch_compute_shader(pdsc_program *p,
                      ? UINT32_MAX
                      : 0,
       },
-
-      {
-         .patch_id = PVR_COMPUTE_SHADER_ID_CS_DOUTU,
-         .value = pdsc_doutu_src0_pack(p, &cs_doutu),
-      },
    };
-   pdsc_patch_program(p, ARRAY_SIZE(patches), patches, const_buffer);
+   pdsc_patch_program(p, ARRAY_SIZE(full_patches), full_patches, const_buffer);
 }

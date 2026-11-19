@@ -243,6 +243,11 @@ struct pvr_device {
 
       pdsc_program *compute_shader;
       struct pvr_pds_upload compute_shader_code;
+      /* Without what most dispatches do not need
+       * (pdsc_compute_shader_needs_full()).
+       */
+      pdsc_program *compute_shader_fast;
+      struct pvr_pds_upload compute_shader_fast_code;
    } pdsc_precomp_programs;
 
    /* Render states of framebuffers and dynamic renders, by what they are

@@ -155,7 +155,7 @@ static VkResult pvr_create_compute_query_precomp_program(
    if (result != VK_SUCCESS)
       return result;
 
-   pdsc_program *p = device->pdsc_precomp_programs.compute_shader;
+   pdsc_program *p = device->pdsc_precomp_programs.compute_shader_fast;
 
    result = pvr_gpu_upload_pds(device,
                                pdsc_program_data(p),
@@ -733,7 +733,7 @@ VkResult pvr_arch_tess_dispatch(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_private_compute_pipeline pipeline = {
       /* The device's compute program, with the kernel's data segment. */
       .pds_code_offset = cmd_buffer->device->pdsc_precomp_programs
-                            .compute_shader_code.code_offset,
+                            .compute_shader_fast_code.code_offset,
       .pds_data_offset = prog->pds_prim_code.data_offset,
       .pds_data_size_dw = prog->primary_data_size_dw,
       .pds_temps_used = prog->primary_num_temps,
@@ -827,7 +827,7 @@ VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
    }
 
    pipeline.pds_code_offset =
-      device->pdsc_precomp_programs.compute_shader_code.code_offset;
+      device->pdsc_precomp_programs.compute_shader_fast_code.code_offset;
    pipeline.pds_data_offset = query_prog->pds_prim_code.data_offset;
 
    pipeline.pds_shared_update_code_offset =

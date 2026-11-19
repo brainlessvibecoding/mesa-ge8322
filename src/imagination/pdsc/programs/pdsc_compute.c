@@ -72,6 +72,9 @@ enum pvr_compute_shader_id {
 
    /** Patch ID for CS doutu src0. */
    PVR_COMPUTE_SHADER_ID_CS_DOUTU,
+
+   /** Patch ID for the fast CCS doutw src1 that zeroes the barrier counters. */
+   PVR_COMPUTE_SHADER_ID_CCS_ZERO_WORDS,
 };
 
 /* PDSC compute_shader saved ref IDs. */
@@ -90,24 +93,28 @@ enum pvr_compute_shader_ref_id {
  * local IDs into the coefficients in the coefficient sync task, which runs
  * once for each work group and can run a coefficient update shader, and skips
  * the work under conditional rendering in the compute shader task, which runs
- * once for each instance. The fast ones leave all that out (with dmas, the
- * zeroing and the number of work groups stay) and write only the work group ID
- * and the flat local invocation index, which the hardware preloads: they need
- * no temps beyond the preloaded ones, so more of their tasks fit in the PDS at
- * a time, and the instance part, run 32 times a task, is four instructions. A
- * dispatch of 16-invocation groups that needs none of it took 130 ms with the
- * full program where 16.6 ms do.
+ * once for each instance. The fast ones leave all that out (but for the two
+ * words of the barrier counters, which they zero from a constant, and the
+ * number of work groups) and write only the work group ID and the flat local
+ * invocation index, which the hardware preloads: they need no temps beyond the
+ * preloaded ones, so more of their tasks fit in the PDS at a time, and the
+ * instance part, run 32 times a task, is four instructions. A dispatch of
+ * 16-invocation groups that needs none of it took 130 ms with the full program
+ * where 16.6 ms do.
  */
 static pdsc_program *pdsc_compute_shader_build(void *mem_ctx,
                                                enum pdsc_feature features,
                                                bool full,
-                                               bool dmas)
+                                               bool zero,
+                                               bool num_wgs)
 {
-   pdsc_program *p = pdsc_program_create(mem_ctx,
-                                         features,
-                                         full   ? "compute_shader"
-                                         : dmas ? "compute_shader_fast_dmas"
-                                                : "compute_shader_fast");
+   pdsc_program *p =
+      pdsc_program_create(mem_ctx,
+                          features,
+                          full      ? "compute_shader"
+                          : num_wgs ? "compute_shader_fast_num_wgs"
+                          : zero    ? "compute_shader_fast_zero"
+                                    : "compute_shader_fast");
 
    /* First four temps in ccs. */
    DECL_TEMP32_ALIAS(p, ccs_wgid_x, PDSC_PRE_TEMP_CCS_WGID_X);
@@ -167,7 +174,7 @@ static pdsc_program *pdsc_compute_shader_build(void *mem_ctx,
       ALLOC_CONST32(p, base_wgid_y, PVR_COMPUTE_SHADER_ID_CCS_BASE_WGID_Y);
       ALLOC_CONST32(p, base_wgid_z, PVR_COMPUTE_SHADER_ID_CCS_BASE_WGID_Z);
 
-      if (full || dmas) {
+      if (full) {
          /* Zero out coefficients/local/workgroup memory
           * (if requested by the driver).
           */
@@ -175,7 +182,20 @@ static pdsc_program *pdsc_compute_shader_build(void *mem_ctx,
                     PVR_COMPUTE_SHADER_ID_CCS_ZERO_SRC0,
                     PVR_COMPUTE_SHADER_ID_CCS_ZERO_SRC1,
                     false);
+      } else if (zero) {
+         /* The two words of the barrier counters, from a constant: unlike a
+          * DOUTD from a buffer of zeros, nothing to read from memory for
+          * each work group.
+          */
+         ALLOC_VAL_CONST64(p, zero64, 0);
+         pdsc_doutw(p,
+                    zero64,
+                    PVR_COMPUTE_SHADER_ID_CCS_ZERO_WORDS,
+                    pdsc_ref_null(),
+                    false);
+      }
 
+      if (full || num_wgs) {
          /* Write out num workgroups (if requested by the driver). */
          pdsc_doutd(p,
                     PVR_COMPUTE_SHADER_ID_CCS_NUM_WGS_SRC0,
@@ -393,25 +413,31 @@ static pdsc_program *pdsc_compute_shader_build(void *mem_ctx,
 
 pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
 {
-   return pdsc_compute_shader_build(mem_ctx, features, true, true);
+   return pdsc_compute_shader_build(mem_ctx, features, true, true, true);
 }
 
 pdsc_program *pdsc_compute_shader_fast_gen(void *mem_ctx,
                                            enum pdsc_feature features)
 {
-   return pdsc_compute_shader_build(mem_ctx, features, false, false);
+   return pdsc_compute_shader_build(mem_ctx, features, false, false, false);
 }
 
-pdsc_program *pdsc_compute_shader_fast_dmas_gen(void *mem_ctx,
+pdsc_program *pdsc_compute_shader_fast_zero_gen(void *mem_ctx,
                                                 enum pdsc_feature features)
 {
-   return pdsc_compute_shader_build(mem_ctx, features, false, true);
+   return pdsc_compute_shader_build(mem_ctx, features, false, true, false);
+}
+
+pdsc_program *pdsc_compute_shader_fast_num_wgs_gen(void *mem_ctx,
+                                                   enum pdsc_feature features)
+{
+   return pdsc_compute_shader_build(mem_ctx, features, false, true, true);
 }
 
 bool pdsc_compute_shader_needs_full(const struct pdsc_compute_arguments *args)
 {
    return args->cond_render_addr || args->coeff_update_shader_addr ||
-          args->ccs_lid_count || args->cs_lid_count > 1;
+          args->ccs_lid_count || args->cs_lid_count > 1 || args->zero_count > 2;
 }
 
 void pdsc_patch_compute_shader(pdsc_program *p,
@@ -530,6 +556,19 @@ void pdsc_patch_compute_shader(pdsc_program *p,
       cs_lid_xy.last_issue = true;
    }
 
+   const enum pdsc_doutw_bsize bsize_lut_zero[] = {
+      [0] = PDSC_DOUTW_BSIZE_NONE,
+      [1] = PDSC_DOUTW_BSIZE_LOWER,
+      [2] = PDSC_DOUTW_BSIZE_ALL64,
+   };
+   struct pdsc_doutw_src1 ccs_zero_words = {
+      .last_issue = false,
+      .store_dest = PDSC_STORE_DEST_COMMON,
+      .cmode = PDSC_CMODE_LD_CACHED,
+      .ao = args->zero_start,
+      .bsize = bsize_lut_zero[MIN2(args->zero_count, 2)],
+   };
+
    pdsc_patch patches[] = {
       {
          .patch_id = PVR_COMPUTE_SHADER_ID_CCS_BASE_WGID_X,
@@ -592,6 +631,11 @@ void pdsc_patch_compute_shader(pdsc_program *p,
       {
          .patch_id = PVR_COMPUTE_SHADER_ID_CS_DOUTU,
          .value = pdsc_doutu_src0_pack(p, &cs_doutu),
+      },
+
+      {
+         .patch_id = PVR_COMPUTE_SHADER_ID_CCS_ZERO_WORDS,
+         .value = pdsc_doutw_src1_pack(p, &ccs_zero_words),
       },
    };
    /* The fast program leaves out what a dispatch does not need. */

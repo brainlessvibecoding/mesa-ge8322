@@ -8139,10 +8139,14 @@ static void pvr_compute_update_kernel(
    if (pdsc_compute_shader_needs_full(&args)) {
       compute_shader = device->pdsc_precomp_programs.compute_shader;
       compute_shader_code = &device->pdsc_precomp_programs.compute_shader_code;
-   } else if (args.zero_count || args.num_wgs_count) {
-      compute_shader = device->pdsc_precomp_programs.compute_shader_fast_dmas;
+   } else if (args.num_wgs_count) {
+      compute_shader = device->pdsc_precomp_programs.compute_shader_fast_num_wgs;
       compute_shader_code =
-         &device->pdsc_precomp_programs.compute_shader_fast_dmas_code;
+         &device->pdsc_precomp_programs.compute_shader_fast_num_wgs_code;
+   } else if (args.zero_count) {
+      compute_shader = device->pdsc_precomp_programs.compute_shader_fast_zero;
+      compute_shader_code =
+         &device->pdsc_precomp_programs.compute_shader_fast_zero_code;
    } else {
       compute_shader = device->pdsc_precomp_programs.compute_shader_fast;
       compute_shader_code =

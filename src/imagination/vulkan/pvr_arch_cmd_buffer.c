@@ -142,16 +142,9 @@ struct pvr_renderpass_hwsetup_render *pvr_arch_pass_info_get_hw_render(
 static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_sub_cmd *sub_cmd)
 {
-   bool secondary_cont;
-
    if (sub_cmd->owned) {
       switch (sub_cmd->type) {
       case PVR_SUB_CMD_TYPE_GRAPHICS:
-         secondary_cont = cmd_buffer->vk.level ==
-                             VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
-                          (cmd_buffer->usage_flags &
-                           VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT);
-
          util_dynarray_fini(&sub_cmd->gfx.sec_query_indices);
          util_dynarray_fini(&sub_cmd->gfx.sec_timestamps);
          util_dynarray_fini(&sub_cmd->gfx.unbound_deferred_clears);
@@ -169,11 +162,6 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          if (sub_cmd->gfx.tess_compute) {
             pvr_csb_finish(&sub_cmd->gfx.tess_compute->compute.control_stream);
             vk_free(&cmd_buffer->vk.pool->alloc, sub_cmd->gfx.tess_compute);
-         }
-         if (sub_cmd->is_dynamic_render && !secondary_cont) {
-            pvr_dynamic_render_info_destroy(cmd_buffer->device,
-                                            cmd_buffer,
-                                            sub_cmd->gfx.dr_info);
          }
          break;
 
@@ -236,6 +224,13 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
       pvr_render_state_release(cmd_buffer->device, *rstate);
    }
    util_dynarray_fini(&cmd_buffer->render_states);
+
+   util_dynarray_foreach (&cmd_buffer->dynamic_render_infos,
+                          struct pvr_dynamic_render_info *,
+                          dr_info) {
+      pvr_dynamic_render_info_destroy(cmd_buffer->device, cmd_buffer, *dr_info);
+   }
+   util_dynarray_fini(&cmd_buffer->dynamic_render_infos);
 
    list_for_each_entry_safe (struct pvr_suballoc_bo,
                              suballoc_bo,
@@ -327,6 +322,7 @@ static VkResult pvr_cmd_buffer_create(struct pvr_device *device,
    cmd_buffer->scissor_array = UTIL_DYNARRAY_INIT;
    cmd_buffer->deferred_csb_commands = UTIL_DYNARRAY_INIT;
    cmd_buffer->render_states = UTIL_DYNARRAY_INIT;
+   cmd_buffer->dynamic_render_infos = UTIL_DYNARRAY_INIT;
 
    list_inithead(&cmd_buffer->deferred_clears);
    list_inithead(&cmd_buffer->sub_cmds);
@@ -6232,6 +6228,20 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       return;
    }
 
+   /* The command buffer holds the render info until it is reset. */
+   struct pvr_dynamic_render_info **dr_info_ref =
+      util_dynarray_grow(&cmd_buffer->dynamic_render_infos,
+                         struct pvr_dynamic_render_info *,
+                         1);
+   if (!dr_info_ref) {
+      pvr_dynamic_render_info_destroy(device, cmd_buffer, dr_info);
+      vk_command_buffer_set_error(&cmd_buffer->vk,
+                                  VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   *dr_info_ref = dr_info;
+
    state->render_pass_info.dr_info = dr_info;
    state->render_pass_info.hw_render = &dr_info->hw_render;
    state->render_pass_info.render_area = (VkRect2D){
@@ -6268,7 +6278,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          dr_info->hw_render.tile_buffers_count);
       if (result != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd_buffer->vk, result);
-         goto err_destroy_dynamic_render_info;
+         return;
       }
    }
 
@@ -6341,9 +6351,6 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
 
 err_cleanup_tile_buffers:
    pvr_device_free_tile_buffer_state(device);
-
-err_destroy_dynamic_render_info:
-   pvr_dynamic_render_info_destroy(device, cmd_buffer, dr_info);
 }
 
 static VkResult
@@ -6550,6 +6557,18 @@ static void pvr_cmd_buffer_state_from_dynamic_inheritance(
       }
    }
 
+   struct pvr_dynamic_render_info **dr_info_ref =
+      util_dynarray_grow(&cmd_buffer->dynamic_render_infos,
+                         struct pvr_dynamic_render_info *,
+                         1);
+   if (!dr_info_ref) {
+      vk_command_buffer_set_error(&cmd_buffer->vk,
+                                  VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_destroy_mrt_setup;
+   }
+
+   *dr_info_ref = dr_info;
+
    cmd_buffer->state.render_pass_info.hw_render = &dr_info->hw_render;
    cmd_buffer->state.render_pass_info.dr_info = dr_info;
 
@@ -6652,8 +6671,11 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
          state->vis_test_enabled = state->vis_test_inherited;
          state->vis_reg_inherited = state->vis_test_inherited;
 
-         if (!pBeginInfo->pInheritanceInfo->renderPass)
+         if (!pBeginInfo->pInheritanceInfo->renderPass) {
             state->current_sub_cmd->is_dynamic_render = true;
+            state->current_sub_cmd->gfx.dr_info =
+               state->render_pass_info.dr_info;
+         }
       }
 
       state->dirty.isp_userpass = true;
@@ -12573,7 +12595,17 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
                         sec_sub_cmd,
                         &sec_cmd_buffer->sub_cmds,
                         link) {
-      /* Only graphics secondary execution supported within a renderpass. */
+      /* Only graphics secondary execution supported within a renderpass,
+       * with the barrier event that follows a barrier store, which the
+       * barrier store below takes over.
+       */
+      if (sec_sub_cmd->type == PVR_SUB_CMD_TYPE_EVENT) {
+         assert(sec_sub_cmd->link.prev != &sec_cmd_buffer->sub_cmds &&
+                list_entry(sec_sub_cmd->link.prev, struct pvr_sub_cmd, link)
+                   ->gfx.barrier_store);
+         continue;
+      }
+
       assert(sec_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
 
       if (!sec_sub_cmd->gfx.empty_cmd) {
@@ -12714,6 +12746,20 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
          result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
          if (result != VK_SUCCESS)
             return result;
+
+         /* A barrier in the secondary put an event between the two renders
+          * (pvr_cmd_buffer_insert_mid_frag_barrier_event()): it goes between
+          * them in the primary too.
+          */
+         if (sec_next->type == PVR_SUB_CMD_TYPE_EVENT) {
+            result = pvr_execute_sub_cmd(cmd_buffer, sec_next);
+            if (result != VK_SUCCESS)
+               return result;
+
+            sec_next =
+               list_entry(sec_next->link.next, struct pvr_sub_cmd, link);
+            assert(sec_next->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+         }
 
          result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer,
                                                     PVR_SUB_CMD_TYPE_GRAPHICS);

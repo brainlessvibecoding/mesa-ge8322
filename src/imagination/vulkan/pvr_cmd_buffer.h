@@ -795,6 +795,11 @@ struct pvr_cmd_buffer {
    /* Render states of the dynamic renders recorded, a reference each. */
    struct util_dynarray render_states;
 
+   /* Render infos of the dynamic renders recorded and of an inherited one:
+    * the sub commands of a render share it, and it goes at the reset.
+    */
+   struct util_dynarray dynamic_render_infos;
+
    struct list_head sub_cmds;
 
    /* U-trace integration */

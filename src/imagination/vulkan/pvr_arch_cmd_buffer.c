@@ -6411,6 +6411,7 @@ static void pvr_cmd_buffer_state_from_dynamic_inheritance(
                              &device->vk.alloc,
                              VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)) {
       vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
    }
 
    dr_info->hw_render.sample_count = inheritance_info->rasterizationSamples;
@@ -6655,6 +6656,9 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
             assert(dyn_inheritance_info);
             pvr_cmd_buffer_state_from_dynamic_inheritance(cmd_buffer,
                                                           dyn_inheritance_info);
+            result = vk_command_buffer_get_record_result(&cmd_buffer->vk);
+            if (result != VK_SUCCESS)
+               return result;
          } else {
             pvr_cmd_buffer_state_from_render_pass_inheritance(
                state,

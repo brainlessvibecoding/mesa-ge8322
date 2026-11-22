@@ -515,7 +515,9 @@ zink_descriptor_program_init(struct zink_context *ctx, struct zink_program *pg)
       stages = ((struct zink_gfx_program*)pg)->shaders;
 
    if (!pg->is_compute && stages[MESA_SHADER_FRAGMENT]->info.fs.uses_fbfetch_output) {
+      /* the input attachments are in the push set, which must be pushed even if no stage has uniforms */
       push_count = 1;
+      pg->dd.push_usage |= BITFIELD64_BIT(MESA_SHADER_FRAGMENT);
       pg->dd.fbfetch = true;
    }
 

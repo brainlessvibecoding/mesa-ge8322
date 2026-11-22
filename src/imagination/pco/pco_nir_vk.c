@@ -208,8 +208,20 @@ lower_image_derefs(nir_builder *b, nir_intrinsic_instr *intr, pco_data *data)
        * and are read from memory like input attachments that are not on chip.
        */
       unsigned ia_idx = var->data.index;
-      bool onchip = ia_idx < ARRAY_SIZE(data->fs.ia_formats) &&
-                    data->fs.ia_formats[ia_idx] != PIPE_FORMAT_NONE;
+      bool onchip = true;
+
+      /* Element n of an array has the input attachment index of element 0
+       * plus n; with a dynamic index it is read from memory.
+       */
+      if (deref->deref_type == nir_deref_type_array) {
+         if (nir_src_is_const(deref->arr.index))
+            ia_idx += nir_src_as_uint(deref->arr.index);
+         else
+            onchip = false;
+      }
+
+      onchip &= ia_idx < ARRAY_SIZE(data->fs.ia_formats) &&
+                data->fs.ia_formats[ia_idx] != PIPE_FORMAT_NONE;
 
       bool is_stencil = onchip &&
                         (data->fs.ia_has_stencil & BITFIELD_BIT(ia_idx));

@@ -1643,57 +1643,110 @@ optimize_nir(struct nir_shader *s, struct zink_shader *zs, bool can_shrink)
    } while (progress);
 }
 
-/* - copy the lowered fbfetch variable
- * - set the new one up as an input attachment for descriptor 0.6
- * - load it as an image
- * - overwrite the previous load
+/* the colour attachment a framebuffer fetch reads, or -1 for an indirect index */
+static int
+fbfetch_target(nir_deref_instr *deref)
+{
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   int target = var->data.location == FRAG_RESULT_COLOR ? 0 : var->data.location - FRAG_RESULT_DATA0;
+   if (deref->deref_type == nir_deref_type_array) {
+      if (!nir_src_is_const(deref->arr.index))
+         return -1;
+      target += nir_src_as_uint(deref->arr.index);
+   }
+   return target;
+}
+
+struct lower_fbfetch_state {
+   nir_variable *fbfetch;
+   bool ms;
+};
+
+/* - replace each framebuffer fetch with a load of the input attachment for descriptor 0.5
+ *   whose index is the colour attachment it reads: element n of an array if more than
+ *   the first attachment is read
  */
 static bool
-lower_fbfetch_instr(nir_builder *b, nir_instr *instr, void *data)
+lower_fbfetch_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   bool ms = data != NULL;
-   if (instr->type != nir_instr_type_intrinsic)
-      return false;
-   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   struct lower_fbfetch_state *state = data;
    if (intr->intrinsic != nir_intrinsic_load_deref)
       return false;
-   nir_variable *var = nir_intrinsic_get_var(intr, 0);
-   if (!var->data.fb_fetch_output)
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!nir_deref_mode_is(deref, nir_var_shader_out) || !nir_deref_instr_get_variable(deref)->data.fb_fetch_output)
       return false;
-   b->cursor = nir_after_instr(instr);
-   nir_variable *fbfetch = nir_variable_clone(var, b->shader);
-   /* If Dim is SubpassData, ... Image Format must be Unknown
-    * - SPIRV OpTypeImage specification
-    */
-   fbfetch->data.image.format = 0;
-   fbfetch->data.index = 0; /* fix this if more than 1 fbfetch target is supported */
-   fbfetch->data.mode = nir_var_uniform;
-   fbfetch->data.binding = ZINK_FBFETCH_BINDING;
-   fbfetch->data.binding = ZINK_FBFETCH_BINDING;
-   fbfetch->data.sample = ms;
-   enum glsl_sampler_dim dim = ms ? GLSL_SAMPLER_DIM_SUBPASS_MS : GLSL_SAMPLER_DIM_SUBPASS;
-   fbfetch->type = glsl_image_type(dim, false, GLSL_TYPE_FLOAT);
-   nir_shader_add_variable(b->shader, fbfetch);
-   nir_def *deref = &nir_build_deref_var(b, fbfetch)->def;
-   nir_def *sample = ms ? nir_load_sample_id(b) : nir_undef(b, 1, 32);
-   nir_def *load = nir_image_deref_load(b, 4, 32, deref, nir_imm_vec4(b, 0, 0, 0, 1), sample, nir_imm_int(b, 0));
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_deref_instr *ia = nir_build_deref_var(b, state->fbfetch);
+   if (glsl_type_is_array(state->fbfetch->type))
+      ia = nir_build_deref_array_imm(b, ia, fbfetch_target(deref));
+   nir_def *sample = state->ms ? nir_load_sample_id(b) : nir_undef(b, 1, 32);
+   nir_def *load = nir_image_deref_load(b, 4, 32, &ia->def, nir_imm_vec4(b, 0, 0, 0, 1), sample, nir_imm_int(b, 0));
    nir_def_rewrite_uses(&intr->def, load);
    return true;
 }
 
 static bool
-lower_fbfetch(nir_shader *shader, nir_variable **fbfetch, bool ms)
+find_fbfetch_targets(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   unsigned *targets = data;
+   if (intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!nir_deref_mode_is(deref, nir_var_shader_out) || !nir_deref_instr_get_variable(deref)->data.fb_fetch_output)
+      return false;
+   int target = fbfetch_target(deref);
+   assert(target >= 0 && target < PIPE_MAX_COLOR_BUFS);
+   *targets |= BITFIELD_BIT(target);
+   return false;
+}
+
+static bool
+lower_fbfetch(nir_shader *shader, bool ms)
+{
+   nir_variable *out = NULL;
    nir_foreach_shader_out_variable(var, shader) {
       if (var->data.fb_fetch_output) {
-         *fbfetch = var;
+         out = var;
          break;
       }
    }
-   assert(*fbfetch);
-   if (!*fbfetch)
+   assert(out);
+   if (!out)
       return false;
-   return nir_shader_instructions_pass(shader, lower_fbfetch_instr, nir_metadata_control_flow, (void*)ms);
+   /* an attachment index must be known: indexing an array of input attachments
+    * dynamically needs a feature that is not required
+    */
+   struct set vars;
+   _mesa_pointer_set_init(&vars, NULL);
+   nir_foreach_shader_out_variable(var, shader) {
+      if (var->data.fb_fetch_output)
+         _mesa_set_add(&vars, var);
+   }
+   bool progress = nir_lower_indirect_var_derefs_to_if_else_trees(shader, &vars);
+   _mesa_set_fini(&vars, NULL);
+   unsigned targets = 0;
+   nir_shader_intrinsics_pass(shader, find_fbfetch_targets, nir_metadata_all, &targets);
+   if (!targets)
+      return progress;
+
+   /* If Dim is SubpassData, ... Image Format must be Unknown
+    * - SPIRV OpTypeImage specification
+    */
+   nir_variable *fbfetch = nir_variable_clone(out, shader);
+   fbfetch->data.image.format = 0;
+   /* the input attachment index of element 0, which is colour attachment 0 */
+   fbfetch->data.index = 0;
+   fbfetch->data.mode = nir_var_uniform;
+   fbfetch->data.binding = ZINK_FBFETCH_BINDING;
+   fbfetch->data.sample = ms;
+   enum glsl_sampler_dim dim = ms ? GLSL_SAMPLER_DIM_SUBPASS_MS : GLSL_SAMPLER_DIM_SUBPASS;
+   fbfetch->type = glsl_image_type(dim, false, GLSL_TYPE_FLOAT);
+   if (targets != BITFIELD_BIT(0))
+      fbfetch->type = glsl_array_type(fbfetch->type, util_last_bit(targets), 0);
+   nir_shader_add_variable(shader, fbfetch);
+
+   struct lower_fbfetch_state state = {fbfetch, ms};
+   return nir_shader_intrinsics_pass(shader, lower_fbfetch_instr, nir_metadata_control_flow, &state) || progress;
 }
 
 /*
@@ -4317,8 +4370,7 @@ zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shad
          if (zs->fs.legacy_shadow_mask && !key->base.needs_zs_shader_swizzle)
             NIR_PASS(need_optimize, nir, lower_zs_swizzle_tex, zink_fs_key_base(key)->shadow_needs_shader_swizzle ? extra_data : NULL, true);
          if (nir->info.fs.uses_fbfetch_output) {
-            nir_variable *fbfetch = NULL;
-            NIR_PASS(_, nir, lower_fbfetch, &fbfetch, zink_fs_key_base(key)->fbfetch_ms);
+            NIR_PASS(_, nir, lower_fbfetch, zink_fs_key_base(key)->fbfetch_ms);
             need_optimize = true;
          }
          nir_foreach_shader_in_variable_safe(var, nir) {

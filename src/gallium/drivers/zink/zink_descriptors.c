@@ -266,7 +266,7 @@ create_gfx_layout(struct zink_context *ctx, struct zink_descriptor_layout_key **
    if (fbfetch) {
       bindings[ZINK_GFX_SHADER_COUNT].binding = ZINK_FBFETCH_BINDING;
       bindings[ZINK_GFX_SHADER_COUNT].descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-      bindings[ZINK_GFX_SHADER_COUNT].descriptorCount = 1;
+      bindings[ZINK_GFX_SHADER_COUNT].descriptorCount = screen->max_fbfetch;
       bindings[ZINK_GFX_SHADER_COUNT].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
       bindings[ZINK_GFX_SHADER_COUNT].pImmutableSamplers = NULL;
    }
@@ -1005,7 +1005,7 @@ create_push_pool(struct zink_screen *screen, struct zink_batch_state *bs, bool i
    else {
       sizes[0].descriptorCount = ZINK_GFX_SHADER_COUNT * MAX_LAZY_DESCRIPTORS;
       sizes[1].type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-      sizes[1].descriptorCount = MAX_LAZY_DESCRIPTORS;
+      sizes[1].descriptorCount = MAX_LAZY_DESCRIPTORS * screen->max_fbfetch;
    }
    pool->pool = create_pool(screen, !is_compute && has_fbfetch ? 2 : 1, sizes, 0);
    return pool;
@@ -1439,18 +1439,20 @@ zink_descriptors_update(struct zink_context *ctx, enum zink_pipeline_idx pidx)
             }
             if (!is_compute && ctx->dd.has_fbfetch) {
                uint64_t stage_offset = offset + ctx->dd.db_offset[MESA_SHADER_FRAGMENT + 1];
-               if (pg->dd.fbfetch && screen->info.db_props.inputAttachmentDescriptorSize) {
-                  /* real fbfetch descriptor */
-                  VkDescriptorGetInfoEXT info;
-                  info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
-                  info.pNext = NULL;
-                  info.type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-                  info.data.pInputAttachmentImage = &ctx->di.fbfetch;
-                  VKSCR(GetDescriptorEXT)(screen->dev, &info, screen->info.db_props.inputAttachmentDescriptorSize,
-                                                            bs->dd.db_map + stage_offset);
-               } else {
-                  /* reuse cached dummy descriptor */
-                  memcpy(bs->dd.db_map + stage_offset, ctx->di.fbfetch_db, screen->info.db_props.inputAttachmentDescriptorSize);
+               const size_t size = screen->info.db_props.inputAttachmentDescriptorSize;
+               for (unsigned j = 0; j < screen->max_fbfetch; j++) {
+                  if (pg->dd.fbfetch && size) {
+                     /* real fbfetch descriptor */
+                     VkDescriptorGetInfoEXT info;
+                     info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+                     info.pNext = NULL;
+                     info.type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+                     info.data.pInputAttachmentImage = &ctx->di.fbfetch[j];
+                     VKSCR(GetDescriptorEXT)(screen->dev, &info, size, bs->dd.db_map + stage_offset + j * size);
+                  } else {
+                     /* reuse cached dummy descriptor */
+                     memcpy(bs->dd.db_map + stage_offset + j * size, ctx->di.fbfetch_db, size);
+                  }
                }
             }
             bs->dd.cur_db_offset[ZINK_DESCRIPTOR_TYPE_UNIFORMS] = bs->dd.db_offset;
@@ -1718,7 +1720,7 @@ zink_descriptors_init(struct zink_context *ctx)
    init_push_template_entry(&ctx->dd.compute_push_entry, MESA_SHADER_COMPUTE, MESA_SHADER_COMPUTE);
    VkDescriptorUpdateTemplateEntry *entry = &ctx->dd.push_entries[ZINK_GFX_SHADER_COUNT]; //fbfetch
    entry->dstBinding = ZINK_FBFETCH_BINDING;
-   entry->descriptorCount = 1;
+   entry->descriptorCount = screen->max_fbfetch;
    entry->descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
    entry->offset = offsetof(struct zink_context, di.fbfetch);
    entry->stride = sizeof(VkDescriptorImageInfo);

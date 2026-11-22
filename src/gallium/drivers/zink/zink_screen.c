@@ -795,7 +795,7 @@ zink_init_screen_caps(struct zink_screen *screen)
 #if defined(MVK_VERSION)
    caps->fbfetch = 0;
 #else
-   caps->fbfetch = screen->info.have_KHR_dynamic_rendering_local_read;
+   caps->fbfetch = screen->max_fbfetch;
 #endif
    caps->fbfetch_coherent = caps->fbfetch && screen->info.have_EXT_rasterization_order_attachment_access;
 
@@ -3904,6 +3904,17 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    if (!screen->info.rb2_feats.nullDescriptor) {
       mesa_loge("Zink requires the nullDescriptor feature of KHR/EXT robustness2.");
       goto fail;
+   }
+
+   if (screen->info.have_KHR_dynamic_rendering_local_read) {
+      const VkPhysicalDeviceLimits *limits = &screen->info.props.limits;
+      unsigned max_fbfetch = MIN3(PIPE_MAX_COLOR_BUFS, limits->maxColorAttachments,
+                                  MIN2(limits->maxPerStageDescriptorInputAttachments,
+                                       limits->maxDescriptorSetInputAttachments));
+      /* the input attachments share the push set with the uniform buffers */
+      if (screen->info.have_KHR_push_descriptor)
+         max_fbfetch = MIN2(max_fbfetch, screen->info.push_props.maxPushDescriptors - ZINK_GFX_SHADER_COUNT);
+      screen->max_fbfetch = MAX2(max_fbfetch, 1);
    }
 
    if (zink_set_driver_strings(screen)) {

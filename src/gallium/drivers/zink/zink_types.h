@@ -1654,6 +1654,8 @@ struct zink_screen {
    bool have_D24_UNORM_S8_UINT;
    bool have_D32_SFLOAT_S8_UINT;
    bool have_triangle_fans;
+   /* the input attachments a framebuffer fetch can read, one for each colour attachment */
+   unsigned max_fbfetch;
    bool have_dynamic_state_vertex_input_binding_stride;
    bool need_decompose_attrs;
    bool need_2D_zs;
@@ -2225,7 +2227,7 @@ struct zink_context {
          } db;
       };
 
-      VkDescriptorImageInfo fbfetch;
+      VkDescriptorImageInfo fbfetch[PIPE_MAX_COLOR_BUFS];
       uint8_t fbfetch_db[ZINK_FBFETCH_DESCRIPTOR_SIZE];
 
       /* the current state of the zs swizzle data */

@@ -4243,6 +4243,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    }
 
    simple_mtx_init(&screen->semaphores_lock, mtx_plain);
+   simple_mtx_init(&screen->gfx_shader_free_lock, mtx_plain);
    util_dynarray_init(&screen->semaphores, NULL);
    util_dynarray_init(&screen->fd_semaphores, NULL);
 

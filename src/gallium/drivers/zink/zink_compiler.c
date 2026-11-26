@@ -6215,8 +6215,8 @@ gfx_shader_prune(struct zink_screen *screen, struct zink_shader *shader)
    return true;
 }
 
-void
-zink_gfx_shader_free(struct zink_screen *screen, struct zink_shader *shader)
+static void
+gfx_shader_free_locked(struct zink_screen *screen, struct zink_shader *shader)
 {
    assert(shader->info.stage != MESA_SHADER_COMPUTE);
    util_queue_fence_wait(&shader->precompile.fence);
@@ -6245,7 +6245,7 @@ zink_gfx_shader_free(struct zink_screen *screen, struct zink_shader *shader)
    if (shader->info.stage == MESA_SHADER_TESS_EVAL &&
        shader->non_fs.generated_tcs) {
       /* automatically destroy generated tcs shaders when tes is destroyed */
-      zink_gfx_shader_free(screen, shader->non_fs.generated_tcs);
+      gfx_shader_free_locked(screen, shader->non_fs.generated_tcs);
       shader->non_fs.generated_tcs = NULL;
    }
    if (shader->info.stage < MESA_SHADER_FRAGMENT) {
@@ -6253,13 +6253,24 @@ zink_gfx_shader_free(struct zink_screen *screen, struct zink_shader *shader)
          for (int j = 0; j < ARRAY_SIZE(shader->non_fs.generated_gs[0]); j++) {
             if (shader->non_fs.generated_gs[i][j]) {
                /* automatically destroy generated gs shaders when owner is destroyed */
-               zink_gfx_shader_free(screen, shader->non_fs.generated_gs[i][j]);
+               gfx_shader_free_locked(screen, shader->non_fs.generated_gs[i][j]);
                shader->non_fs.generated_gs[i][j] = NULL;
             }
          }
       }
    }
    zink_shader_free(screen, shader);
+}
+
+void
+zink_gfx_shader_free(struct zink_screen *screen, struct zink_shader *shader)
+{
+   /* gfx_shader_prune() reaches the program's other shaders through the
+    * program: freeing one shader at a time keeps them alive meanwhile
+    */
+   simple_mtx_lock(&screen->gfx_shader_free_lock);
+   gfx_shader_free_locked(screen, shader);
+   simple_mtx_unlock(&screen->gfx_shader_free_lock);
 }
 
 

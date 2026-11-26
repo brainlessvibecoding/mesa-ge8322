@@ -305,8 +305,10 @@ vk_spirv_to_nir(struct vk_device *device,
     * leave out are removed from every function before it is inlined, rather
     * than from each copy of it after.
     */
-   NIR_PASS(_, nir, nir_opt_constant_folding);
-   NIR_PASS(_, nir, nir_opt_dead_cf);
+   if (!exec_list_is_singular(&nir->functions)) {
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dead_cf);
+   }
 
    NIR_PASS(_, nir, nir_inline_functions);
    NIR_PASS(_, nir, nir_opt_copy_prop);

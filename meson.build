@@ -1040,6 +1040,12 @@ build_vtn_bindgen2_for_host = meson.is_cross_build() and meson.can_run_host_bina
 if get_option('mesa-clc') == 'system'
   prog_mesa_clc = find_program('mesa_clc', native : true)
   if not build_vtn_bindgen2_for_host
+    if meson.is_cross_build() and with_driver_using_cl and \
+       cc.sizeof('void *') != meson.get_compiler('c', native : true).sizeof('void *')
+      error('vtn_bindgen2 of the build machine writes NIR that the host ' +
+            'cannot read: their pointer sizes differ. Give the cross build ' +
+            'an exe_wrapper, so that vtn_bindgen2 is built for the host.')
+    endif
     prog_vtn_bindgen2 = find_program('vtn_bindgen2', native : true)
   endif
   # Even with mesa-clc already built, rusticl still needs clc.

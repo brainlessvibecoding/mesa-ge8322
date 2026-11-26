@@ -28,6 +28,7 @@
 #include "zink_resource.h"
 #include "zink_screen.h"
 
+#include "util/detect_os.h"
 #include "util/os_file.h"
 #include "util/os_time.h"
 #include "util/set.h"
@@ -37,7 +38,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <vulkan/vulkan_win32.h>
-#else
+#endif
+
+#if defined(HAVE_LIBDRM) && (DETECT_OS_LINUX || DETECT_OS_BSD)
 #include "util/libsync.h"
 #endif
 
@@ -168,7 +171,7 @@ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct 
    if (screen->device_lost)
       return true;
 
-#ifndef _WIN32
+#if defined(HAVE_LIBDRM) && (DETECT_OS_LINUX || DETECT_OS_BSD)
    /* the semaphore of an imported sync file cannot be waited on the cpu */
    if (mfence->sync_fd >= 0) {
       int timeout_ms = timeout_ns == OS_TIMEOUT_INFINITE ? -1 :

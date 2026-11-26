@@ -1295,14 +1295,17 @@ for s in [16, 32, 64]:
         optimizations.extend([(('bcsel', a, ('b2f(is_used_once)', 'b@{}'.format(s)), ('b2f', 'c@{}'.format(s))), ('b2f', ('bcsel', a, b, c)))])
 
     if s != 16:
+        no_trunc_lowering = '!options->lower_ftrunc' if s == 32 else \
+                            '!(options->lower_doubles_options & nir_lower_dtrunc)'
         optimizations.extend([
            # Texel fetches of a neighbour, texelFetch(t, ivec2(p) + ivec2(1, 0), 0),
            # on hardware that takes float coordinates.  The largest 32-bit and
            # 64-bit floats below 2^(s-1) are 128 and 1024 below it, so adding a
            # b below 32 can't overflow where the f2i fits, and both sides round
-           # the same sum once.  float16 is spaced only 16 apart there.
+           # the same sum once.  float16 is spaced only 16 apart there.  Where
+           # ftrunc is lowered, it costs more than the i2f and iadd it replaces.
            (('~i2f{}'.format(s), ('iadd', ('f2i{}'.format(s), 'a@{}'.format(s)), '#b(is_ult_32)')),
-            ('fadd', ('ftrunc', a), ('i2f{}'.format(s), b))),
+            ('fadd', ('ftrunc', a), ('i2f{}'.format(s), b)), no_trunc_lowering),
         ])
 
     for B in [32, 64]:

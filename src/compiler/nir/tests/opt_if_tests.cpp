@@ -345,8 +345,8 @@ TEST_P(nir_opt_if_merge_test, opt_if_merge)
 TEST_F(nir_opt_if_test, opt_if_evaluate_condition_use_many_ifs)
 {
    /* With more than 32 uses, the uses of a condition within an if are found
-    * through an index of its uses sorted by block: those within each branch
-    * must still be replaced, and the one after the ifs kept.
+    * by walking the if: those within each branch must still be replaced, and
+    * the one after the ifs kept.
     */
    nir_def *cond = nir_ieq_imm(b, in_def, 1);
    nir_def *in_then[40];
@@ -380,4 +380,88 @@ TEST_F(nir_opt_if_test, opt_if_evaluate_condition_use_many_ifs)
    }
 
    EXPECT_EQ(nir_def_as_alu(after)->src[0].src.ssa, cond);
+}
+
+/* An iand of the condition before the ifs is evaluated within each if, by
+ * the walk of the condition's uses and by the walk of the if alike.
+ */
+static void
+test_alu_before_ifs(nir_builder *b, nir_def *in_def, nir_variable *out_var,
+                    unsigned num_ifs)
+{
+   nir_def *cond = nir_ieq_imm(b, in_def, 1);
+   nir_def *other = nir_ieq_imm(b, in_def, 2);
+   nir_def *both = nir_iand(b, cond, other);
+   nir_def *in_then[40];
+
+   assert(num_ifs <= ARRAY_SIZE(in_then));
+   for (unsigned i = 0; i < num_ifs; i++) {
+      nir_push_if(b, cond);
+      in_then[i] = nir_b2i32(b, both);
+      nir_store_var(b, out_var, in_then[i], 1);
+      nir_pop_if(b, NULL);
+   }
+
+   ASSERT_TRUE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false));
+
+   nir_validate_shader(b->shader, NULL);
+
+   for (unsigned i = 0; i < num_ifs; i++) {
+      nir_alu_instr *iand = nir_src_as_alu(nir_def_as_alu(in_then[i])->src[0].src);
+
+      ASSERT_NE(iand, nullptr);
+      ASSERT_EQ(iand->op, nir_op_iand);
+      ASSERT_TRUE(nir_src_is_const(iand->src[0].src));
+      EXPECT_TRUE(nir_src_as_bool(iand->src[0].src));
+      EXPECT_EQ(iand->src[1].src.ssa, other);
+   }
+}
+
+TEST_F(nir_opt_if_test, opt_if_evaluate_condition_use_alu_before_few_ifs)
+{
+   test_alu_before_ifs(b, in_def, out_var, 4);
+}
+
+TEST_F(nir_opt_if_test, opt_if_evaluate_condition_use_alu_before_many_ifs)
+{
+   test_alu_before_ifs(b, in_def, out_var, 40);
+}
+
+/* In "if (x == 5)", the uses of x within the then branch become 5, found by
+ * the walk of x's uses and by the walk of the branch alike.
+ */
+static void
+test_rewrite_uniform_uses(nir_builder *b, nir_def *in_def, nir_variable *out_var,
+                          unsigned num_ifs)
+{
+   nir_def *uses[40];
+
+   assert(num_ifs <= ARRAY_SIZE(uses));
+   for (unsigned i = 0; i < num_ifs; i++) {
+      nir_push_if(b, nir_ieq_imm(b, in_def, 5));
+      uses[i] = nir_iadd_imm(b, in_def, 1);
+      nir_store_var(b, out_var, uses[i], 1);
+      nir_pop_if(b, NULL);
+   }
+
+   ASSERT_TRUE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false));
+
+   nir_validate_shader(b->shader, NULL);
+
+   for (unsigned i = 0; i < num_ifs; i++) {
+      nir_scalar x = nir_scalar_chase_movs(nir_get_scalar(nir_def_as_alu(uses[i])->src[0].src.ssa, 0));
+
+      ASSERT_TRUE(nir_scalar_is_const(x));
+      EXPECT_EQ(nir_scalar_as_uint(x), 5);
+   }
+}
+
+TEST_F(nir_opt_if_test, opt_if_rewrite_uniform_uses_few_ifs)
+{
+   test_rewrite_uniform_uses(b, in_def, out_var, 4);
+}
+
+TEST_F(nir_opt_if_test, opt_if_rewrite_uniform_uses_many_ifs)
+{
+   test_rewrite_uniform_uses(b, in_def, out_var, 40);
 }

@@ -1567,6 +1567,9 @@ struct zink_screen {
    struct util_dynarray semaphores;
    struct util_dynarray fd_semaphores;
 
+   /* frees of gfx shaders, which release the other shaders' references on their programs */
+   simple_mtx_t gfx_shader_free_lock;
+
    unsigned buffer_rebind_counter;
    unsigned image_rebind_counter;
    unsigned robust_ctx_count;

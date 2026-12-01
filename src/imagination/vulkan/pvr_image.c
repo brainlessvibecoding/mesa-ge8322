@@ -30,6 +30,7 @@
 
 #include "drm-uapi/drm_fourcc.h"
 #include "hwdef/pvr_hw_utils.h"
+#include "hwdef/rogue_hw_utils.h"
 #include "pvr_buffer.h"
 #include "pvr_debug.h"
 #include "pvr_device.h"
@@ -49,14 +50,51 @@
 #include "vk_util.h"
 #include "wsi_common.h"
 
-static void pvr_image_init_memlayout(struct pvr_image *image)
+static bool pvr_image_is_ds_attachment(const struct pvr_image *image)
+{
+   return vk_format_is_depth_or_stencil(image->vk.format) &&
+          ((image->vk.usage | image->vk.stencil_usage) &
+           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+}
+
+/* The ZLS loads and stores a depth/stencil attachment twiddled or with a
+ * stride of whole tiles. Twiddled, it takes the power of two size in each
+ * direction: a 712x1386 attachment the memory of 1024x2048, against 720x1392
+ * with a stride. An attachment of one level, layer and sample gets a stride
+ * when that is smaller.
+ */
+static bool pvr_image_ds_uses_stride(const struct pvr_device_info *dev_info,
+                                     const struct pvr_image *image)
+{
+   const VkExtent3D *extent = &image->vk.extent;
+   uint32_t tile_x;
+   uint32_t tile_y;
+
+   if (image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       !pvr_image_is_ds_attachment(image) || image->vk.mip_levels != 1 ||
+       image->vk.array_layers != 1 ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT) {
+      return false;
+   }
+
+   rogue_get_zls_tile_size_xy(dev_info, &tile_x, &tile_y);
+
+   return (uint64_t)ALIGN_POT(extent->width, tile_x) *
+             ALIGN_POT(extent->height, tile_y) <
+          (uint64_t)util_next_power_of_two(extent->width) *
+             util_next_power_of_two(extent->height);
+}
+
+static void pvr_image_init_memlayout(const struct pvr_device_info *dev_info,
+                                     struct pvr_image *image)
 {
    switch (image->vk.tiling) {
    default:
       UNREACHABLE("bad VkImageTiling");
    case VK_IMAGE_TILING_OPTIMAL:
       if (image->vk.wsi_legacy_scanout ||
-          vk_format_get_ycbcr_info(image->vk.format))
+          vk_format_get_ycbcr_info(image->vk.format) ||
+          pvr_image_ds_uses_stride(dev_info, image))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
       else if (image->vk.image_type == VK_IMAGE_TYPE_3D)
          image->memlayout = PVR_MEMLAYOUT_3DTWIDDLED;
@@ -75,6 +113,7 @@ static void pvr_image_init_memlayout(struct pvr_image *image)
 }
 
 static void pvr_image_plane_init_physical_extent(
+   const struct pvr_device_info *dev_info,
    struct pvr_image *image,
    const VkImageCreateInfo *pCreateInfo,
    unsigned pbe_stride_align,
@@ -103,6 +142,19 @@ static void pvr_image_plane_init_physical_extent(
       plane->physical_extent.width =
          align(plane->physical_extent.width, pbe_stride_align);
 
+      /* The ZLS loads and stores whole tiles, its stride a row of them. */
+      if (pvr_image_is_ds_attachment(image)) {
+         uint32_t tile_x;
+         uint32_t tile_y;
+
+         rogue_get_zls_tile_size_xy(dev_info, &tile_x, &tile_y);
+
+         plane->physical_extent.width =
+            ALIGN_POT(plane->physical_extent.width, tile_x);
+         plane->physical_extent.height =
+            ALIGN_POT(plane->physical_extent.height, tile_y);
+      }
+
       if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
          const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
             vk_find_struct_const(
@@ -129,7 +181,8 @@ static void pvr_image_plane_init_physical_extent(
    }
 }
 
-static void pvr_image_init_physical_extent(struct pvr_image *image,
+static void pvr_image_init_physical_extent(const struct pvr_device_info *dev_info,
+                                           struct pvr_image *image,
                                            const VkImageCreateInfo *pCreateInfo,
                                            unsigned pbe_stride_align)
 {
@@ -139,7 +192,8 @@ static void pvr_image_init_physical_extent(struct pvr_image *image,
       vk_format_get_ycbcr_info(image->vk.format);
 
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
-      pvr_image_plane_init_physical_extent(image,
+      pvr_image_plane_init_physical_extent(dev_info,
+                                           image,
                                            pCreateInfo,
                                            pbe_stride_align,
                                            ycbcr_info,
@@ -557,8 +611,11 @@ VkResult pvr_image_init(struct pvr_device *device,
       assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
    }
 
-   pvr_image_init_memlayout(image);
-   pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
+   pvr_image_init_memlayout(&device->pdevice->dev_info, image);
+   pvr_image_init_physical_extent(&device->pdevice->dev_info,
+                                  image,
+                                  pCreateInfo,
+                                  pbe_stride_align);
    pvr_image_setup_mip_levels(image, pCreateInfo);
 
    if (pvr_image_can_compress(device, pCreateInfo, image)) {

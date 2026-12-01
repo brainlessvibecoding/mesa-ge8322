@@ -239,6 +239,7 @@ enum zink_heap {
 enum zink_alloc_flag {
    ZINK_ALLOC_SPARSE = 1<<0,
    ZINK_ALLOC_NO_SUBALLOC = 1<<1,
+   ZINK_ALLOC_SLAB_BACKING = 1<<2,
 };
 
 enum zink_debug {

@@ -599,7 +599,7 @@ zink_bo_create(struct zink_screen *screen, uint64_t size, unsigned alignment, en
    unsigned max_slab_entry_size = 1 << (last_slab->min_order + last_slab->num_orders - 1);
 
    /* Sub-allocate small buffers from slabs. */
-   if (!(flags & (ZINK_ALLOC_NO_SUBALLOC | ZINK_ALLOC_SPARSE)) &&
+   if (!(flags & (ZINK_ALLOC_NO_SUBALLOC | ZINK_ALLOC_SPARSE | ZINK_ALLOC_SLAB_BACKING)) &&
        size <= max_slab_entry_size) {
       struct pb_slab_entry *entry;
 
@@ -1351,8 +1351,13 @@ bo_slab_alloc(struct zink_screen *screen, unsigned mem_type_idx, unsigned entry_
    unsigned max_entry_size = 1 << (screen->pb.bo_slabs.min_order + screen->pb.bo_slabs.num_orders - 1);
 
    if (entry_size <= max_entry_size) {
-      /* The slab size is twice the size of the largest possible entry. */
-      slab_size = max_entry_size * 2;
+      /* Sixteen entries a slab, from 64 KiB up to twice the size of the largest
+       * possible entry: a slab of that full size for each size class in use
+       * holds a few small objects in 2 MiB, which a GPU sharing the system's
+       * memory pays for in full.
+       */
+      slab_size = CLAMP(util_next_power_of_two(entry_size) * 16, 64 * 1024,
+                        max_entry_size * 2);
 
       if (!util_is_power_of_two_nonzero(entry_size)) {
          assert(util_is_power_of_two_nonzero(entry_size * 4 / 3));
@@ -1371,8 +1376,11 @@ bo_slab_alloc(struct zink_screen *screen, unsigned mem_type_idx, unsigned entry_
    }
    assert(slab_size != 0);
 
+   /* A slab is freed with the slabs' lock held, so its buffer must not be an
+    * entry of the same slabs.
+    */
    slab->buffer = zink_bo(zink_bo_create(screen, slab_size, slab_size, zink_heap_from_domain_flags(screen->info.mem_props.memoryTypes[mem_type_idx].propertyFlags, 0),
-                                         0, mem_type_idx, NULL, clientptr_heap));
+                                         ZINK_ALLOC_SLAB_BACKING, mem_type_idx, NULL, clientptr_heap));
    if (!slab->buffer)
       goto fail;
 

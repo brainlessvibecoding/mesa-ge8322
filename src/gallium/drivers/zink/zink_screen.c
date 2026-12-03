@@ -1673,6 +1673,7 @@ zink_destroy_screen(struct pipe_screen *pscreen)
             mesa_loge("ZINK: vkQueueWaitIdle failed (%s)", vk_Result_to_str(result));
       }
    }
+   screen->destroying = true;
 
 #if HAVE_RENDERDOC_INTEGRATION
    if (screen->renderdoc_capture_all && p_atomic_dec_zero(&num_screens))

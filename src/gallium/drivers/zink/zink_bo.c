@@ -200,7 +200,11 @@ bo_slab_destroy(struct zink_screen *screen, struct zink_bo *bo)
    struct pb_slabs *slabs = clientptr_heap ? &clientptr_heap->slabs : &screen->pb.bo_slabs;
 
    pb_slab_free(slabs, &bo->u.slab.entry);
-   if (!p_atomic_read_relaxed(&screen->base.num_contexts))
+   /* While the screen is destroyed, the entries waiting to be reclaimed may
+    * still point at the usage of batch states that are already freed, so
+    * leave them to pb_slabs_deinit(), which reclaims them all.
+    */
+   if (!p_atomic_read_relaxed(&screen->base.num_contexts) && !screen->destroying)
       pb_slabs_reclaim(slabs);
 }
 

@@ -1580,6 +1580,8 @@ struct zink_screen {
    simple_mtx_t dt_lock;
 
    bool device_lost;
+   /* the screen is being destroyed: nothing runs on the device anymore */
+   bool destroying;
    int drm_fd;
 #ifdef HAVE_LIBDRM
    struct renderonly *ro;

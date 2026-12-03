@@ -57,6 +57,26 @@ struct pvr_queue {
    struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
 
+   /* With timeline syncobjs, a job type's first wait goes into job_wait_sync
+    * as it is, and more are added to a timeline of the type, a point each,
+    * where the waits that the type holds are once they got there: a point is
+    * signalled once all those before it are, so they need not be merged again.
+    * job_wait_sync takes the timeline's last point when a job of the type is
+    * submitted; until then it is stale, and the waits are read from the
+    * timeline. The signals of the queue take the last point of a timeline of
+    * the queue in the same way, which only the jobs and waits of the types
+    * marked as changed since the last signal are added to. Made at their
+    * first use.
+    */
+   struct vk_sync *wait_timeline[PVR_JOB_TYPE_MAX];
+   uint64_t wait_point[PVR_JOB_TYPE_MAX];
+   bool wait_on_timeline[PVR_JOB_TYPE_MAX];
+   bool wait_sync_stale[PVR_JOB_TYPE_MAX];
+   struct vk_sync *signal_timeline;
+   uint64_t signal_point;
+   uint32_t signal_changed_jobs;
+   uint32_t signal_changed_waits;
+
    /* The jobs of each type submitted so far, and for the jobs of each type
     * how many of each type they are after: those their next job waits for, or
     * a job of theirs before it waited for. The jobs of a type start in the

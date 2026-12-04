@@ -166,6 +166,23 @@ static void pvr_spm_scratch_buffer_store_release_head_ref_locked(
    store->head_ref = NULL;
 }
 
+/* Drops the store's own reference to the last scratch buffer it handed out,
+ * kept for the next render state of that size; the render states that use it
+ * keep theirs.
+ */
+void pvr_spm_scratch_buffer_store_trim(struct pvr_device *device)
+{
+   struct pvr_spm_scratch_buffer_store *store =
+      &device->spm_scratch_buffer_store;
+
+   simple_mtx_lock(&store->mtx);
+
+   if (store->head_ref)
+      pvr_spm_scratch_buffer_store_release_head_ref_locked(device, store);
+
+   simple_mtx_unlock(&store->mtx);
+}
+
 VkResult pvr_spm_scratch_buffer_get_buffer(
    struct pvr_device *device,
    uint64_t size,

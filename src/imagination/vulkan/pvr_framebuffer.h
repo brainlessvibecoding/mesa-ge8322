@@ -151,6 +151,7 @@ void pvr_render_state_release(struct pvr_device *device,
                               struct pvr_render_state *rstate);
 void pvr_render_state_cache_remove_pass(struct pvr_device *device,
                                         uint64_t render_pass_id);
+void pvr_render_state_cache_trim(struct pvr_device *device);
 
 VkResult pvr_render_target_set_get(struct pvr_device *device,
                                    uint32_t width,

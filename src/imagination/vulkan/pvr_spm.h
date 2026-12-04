@@ -84,6 +84,7 @@ struct pvr_spm_bgobj_state {
 
 void pvr_spm_init_scratch_buffer_store(struct pvr_device *device);
 void pvr_spm_finish_scratch_buffer_store(struct pvr_device *device);
+void pvr_spm_scratch_buffer_store_trim(struct pvr_device *device);
 
 VkResult pvr_spm_scratch_buffer_get_buffer(
    struct pvr_device *device,

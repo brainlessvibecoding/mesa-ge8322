@@ -55,6 +55,7 @@
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
 #include "pvr_rt_dataset.h"
+#include "pvr_spm.h"
 #include "pvr_types.h"
 #include "pvr_usc.h"
 #include "pvr_util.h"
@@ -406,6 +407,12 @@ void pvr_TrimCommandPool(VkDevice _device,
    pvr_bo_suballocator_trim(&device->suballoc_transfer);
    pvr_bo_suballocator_trim(&device->suballoc_usc);
    pvr_bo_suballocator_trim(&device->suballoc_vis_test);
+
+   /* As are the render states, their render targets and scratch buffers, kept
+    * for renders to come.
+    */
+   pvr_render_state_cache_trim(device);
+   pvr_spm_scratch_buffer_store_trim(device);
 }
 
 void pvr_FreeMemory(VkDevice _device,
@@ -1576,6 +1583,29 @@ void pvr_render_state_cache_remove_pass(struct pvr_device *device,
 
       pvr_render_state_destroy(device, rstate);
    }
+
+   simple_mtx_unlock(&device->render_states.mtx);
+}
+
+/* Frees the render states no framebuffer or command buffer uses: none of their
+ * jobs is pending. Their render target sets stay with the unused ones, as the
+ * parameter buffer their datasets have grown is what the next renders of their
+ * size need.
+ */
+void pvr_render_state_cache_trim(struct pvr_device *device)
+{
+   simple_mtx_lock(&device->render_states.mtx);
+
+   list_for_each_entry_safe (struct pvr_render_state,
+                             rstate,
+                             &device->render_states.unused,
+                             link) {
+      list_del(&rstate->link);
+      _mesa_hash_table_remove_key(device->render_states.states, &rstate->key);
+      pvr_render_state_destroy(device, rstate);
+   }
+   device->render_states.unused_count = 0;
+   device->render_states.unused_scratch_size = 0;
 
    simple_mtx_unlock(&device->render_states.mtx);
 }

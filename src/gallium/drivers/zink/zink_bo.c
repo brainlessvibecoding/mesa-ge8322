@@ -34,6 +34,8 @@
 #include "zink_resource.h"
 #include "zink_screen.h"
 #include "util/u_hash_table.h"
+#include "util/os_time.h"
+#include "util/timespec.h"
 
 #ifdef HAVE_LIBDRM
 #define ZINK_USE_DMABUF
@@ -179,6 +181,86 @@ bo_can_reclaim_slab(void *priv, struct pb_slab_entry *entry)
    return bo_can_reclaim(priv, &bo->base);
 }
 
+/* The cache frees the buffers that have expired only when buffers are added to it
+ * or taken from it, and the slab entries that have been freed only go back to their
+ * slabs (which can then be freed) when an allocation needs them. A process that
+ * stops drawing, such as one whose window is hidden, would keep all of that memory,
+ * so a thread does both once the cache's timeout has passed.
+ */
+static void
+bo_trim_kick(struct zink_screen *screen)
+{
+   if (p_atomic_xchg(&screen->pb.trim.pending, true))
+      return;
+   mtx_lock(&screen->pb.trim.mtx);
+   if (screen->pb.trim.sleeping)
+      u_cnd_monotonic_signal(&screen->pb.trim.cnd);
+   mtx_unlock(&screen->pb.trim.mtx);
+}
+
+/* returns the milliseconds after which there is more to free, 0 if nothing is left */
+static unsigned
+bo_trim(struct zink_screen *screen)
+{
+   /* slabs whose entries are all free give their buffers to the cache */
+   pb_slabs_reclaim(&screen->pb.bo_slabs);
+   unsigned wait_ms = pb_cache_release_expired(&screen->pb.bo_cache);
+
+   simple_mtx_lock(&screen->pb.bo_slabs.mutex);
+   bool busy = !list_is_empty(&screen->pb.bo_slabs.reclaim);
+   simple_mtx_unlock(&screen->pb.bo_slabs.mutex);
+   /* entries that the GPU still uses stay on the list until a later look */
+   if (busy && !wait_ms)
+      wait_ms = screen->pb.bo_cache.msecs;
+   return wait_ms;
+}
+
+static int
+bo_trim_thread(void *data)
+{
+   struct zink_screen *screen = data;
+   unsigned wait_ms = 0;
+
+   u_thread_setname("zink_bo_trim");
+   mtx_lock(&screen->pb.trim.mtx);
+   while (!screen->pb.trim.exit) {
+      if (wait_ms) {
+         /* frees meanwhile do not wake the thread: this look covers them */
+         struct timespec ts;
+         timespec_from_nsec(&ts, os_time_get_nano() + wait_ms * 1000000ull);
+         while (!screen->pb.trim.exit &&
+                u_cnd_monotonic_timedwait(&screen->pb.trim.cnd, &screen->pb.trim.mtx, &ts) == thrd_success);
+      } else if (!p_atomic_read(&screen->pb.trim.pending)) {
+         screen->pb.trim.sleeping = true;
+         u_cnd_monotonic_wait(&screen->pb.trim.cnd, &screen->pb.trim.mtx);
+         screen->pb.trim.sleeping = false;
+         continue;
+      }
+      if (screen->pb.trim.exit)
+         break;
+      p_atomic_set(&screen->pb.trim.pending, false);
+      mtx_unlock(&screen->pb.trim.mtx);
+      wait_ms = bo_trim(screen);
+      mtx_lock(&screen->pb.trim.mtx);
+   }
+   mtx_unlock(&screen->pb.trim.mtx);
+   return 0;
+}
+
+/* stops the thread before the batch states, which slab entries can point at, are destroyed */
+void
+zink_bo_trim_stop(struct zink_screen *screen)
+{
+   if (!screen->pb.trim.started)
+      return;
+   mtx_lock(&screen->pb.trim.mtx);
+   screen->pb.trim.exit = true;
+   u_cnd_monotonic_signal(&screen->pb.trim.cnd);
+   mtx_unlock(&screen->pb.trim.mtx);
+   thrd_join(screen->pb.trim.thread, NULL);
+   screen->pb.trim.started = false;
+}
+
 static void
 bo_slab_free(struct zink_screen *screen, struct pb_slab *pslab)
 {
@@ -200,6 +282,8 @@ bo_slab_destroy(struct zink_screen *screen, struct zink_bo *bo)
    struct pb_slabs *slabs = clientptr_heap ? &clientptr_heap->slabs : &screen->pb.bo_slabs;
 
    pb_slab_free(slabs, &bo->u.slab.entry);
+   if (!clientptr_heap)
+      bo_trim_kick(screen);
    /* While the screen is destroyed, the entries waiting to be reclaimed may
     * still point at the usage of batch states that are already freed, so
     * leave them to pb_slabs_deinit(), which reclaims them all.
@@ -240,10 +324,12 @@ bo_destroy_or_cache(struct zink_screen *screen, struct zink_bo *bo)
    bo->reads.u = NULL;
    bo->writes.u = NULL;
 
-   if (bo->u.real.use_reusable_pool && p_atomic_read_relaxed(&screen->base.num_contexts))
+   if (bo->u.real.use_reusable_pool && p_atomic_read_relaxed(&screen->base.num_contexts)) {
       pb_cache_add_buffer(&screen->pb.bo_cache, bo->cache_entry);
-   else
+      bo_trim_kick(screen);
+   } else {
       bo_destroy(screen, bo);
+   }
 }
 
 static struct zink_bo *
@@ -1452,6 +1538,8 @@ zink_bo_release_unused(struct zink_screen *screen)
 bool
 zink_bo_init(struct zink_screen *screen)
 {
+   mtx_init(&screen->pb.trim.mtx, mtx_plain);
+   u_cnd_monotonic_init(&screen->pb.trim.cnd);
    uint64_t total_mem = 0;
    for (uint32_t i = 0; i < screen->info.mem_props.memoryHeapCount; ++i)
       total_mem += screen->info.mem_props.memoryHeaps[i].size;
@@ -1470,15 +1558,20 @@ zink_bo_init(struct zink_screen *screen)
                         (void*)bo_slab_free)) {
       return false;
    }
+   screen->pb.trim.started =
+      u_thread_create(&screen->pb.trim.thread, bo_trim_thread, screen) == thrd_success;
    return true;
 }
 
 void
 zink_bo_deinit(struct zink_screen *screen)
 {
+   zink_bo_trim_stop(screen);
    if (screen->pb.bo_slabs.groups)
       pb_slabs_deinit(&screen->pb.bo_slabs);
    pb_cache_deinit(&screen->pb.bo_cache);
+   u_cnd_monotonic_destroy(&screen->pb.trim.cnd);
+   mtx_destroy(&screen->pb.trim.mtx);
 }
 
 static bool

@@ -129,6 +129,9 @@ void
 zink_bo_deinit(struct zink_screen *screen);
 
 void
+zink_bo_trim_stop(struct zink_screen *screen);
+
+void
 zink_bo_release_unused(struct zink_screen *screen);
 
 struct pb_buffer_lean *

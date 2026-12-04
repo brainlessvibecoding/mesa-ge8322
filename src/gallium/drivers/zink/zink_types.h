@@ -1625,6 +1625,15 @@ struct zink_screen {
       struct pb_cache bo_cache;
       struct pb_slabs bo_slabs;
       uint32_t next_bo_unique_id;
+      struct {
+         thrd_t thread;
+         mtx_t mtx;
+         struct u_cnd_monotonic cnd;
+         bool started;
+         bool sleeping;
+         bool exit;
+         bool pending;
+      } trim;
    } pb;
    uint8_t heap_map[ZINK_HEAP_MAX][VK_MAX_MEMORY_TYPES];  // mapping from zink heaps to memory type indices
    uint8_t heap_count[ZINK_HEAP_MAX];  // number of memory types per zink heap

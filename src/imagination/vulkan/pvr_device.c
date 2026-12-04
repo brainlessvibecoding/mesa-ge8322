@@ -43,6 +43,7 @@
 #include "hwdef/pvr_hw_utils.h"
 #include "hwdef/rogue_hw_utils.h"
 #include "pvr_bo.h"
+#include "vk_common_entrypoints.h"
 #include "vk_debug_utils.h"
 #include "pvr_buffer.h"
 #include "pvr_entrypoints.h"
@@ -386,6 +387,25 @@ pvr_GetMemoryFdPropertiesKHR(VkDevice _device,
    default:
       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
+}
+
+void pvr_TrimCommandPool(VkDevice _device,
+                         VkCommandPool commandPool,
+                         VkCommandPoolTrimFlags flags)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+
+   vk_common_TrimCommandPool(_device, commandPool, flags);
+
+   /* The pools' command buffers sub-allocate from the device's sub-allocators,
+    * which keep the buffer objects they freed for the next command buffers.
+    */
+   pvr_bo_suballocator_trim(&device->suballoc_general);
+   pvr_bo_suballocator_trim(&device->suballoc_csb);
+   pvr_bo_suballocator_trim(&device->suballoc_pds);
+   pvr_bo_suballocator_trim(&device->suballoc_transfer);
+   pvr_bo_suballocator_trim(&device->suballoc_usc);
+   pvr_bo_suballocator_trim(&device->suballoc_vis_test);
 }
 
 void pvr_FreeMemory(VkDevice _device,

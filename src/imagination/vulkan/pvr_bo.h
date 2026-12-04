@@ -134,6 +134,7 @@ void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
                               struct pvr_device *device,
                               uint32_t default_size);
 void pvr_bo_suballocator_fini(struct pvr_suballocator *suballoc);
+void pvr_bo_suballocator_trim(struct pvr_suballocator *allocator);
 VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
                          uint32_t size,
                          uint32_t alignment,

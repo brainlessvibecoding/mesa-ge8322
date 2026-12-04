@@ -510,6 +510,23 @@ void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
 }
 
 /**
+ * \brief Frees the buffer objects a sub-allocator keeps once all their
+ * sub-allocations are freed.
+ *
+ * \param[in] allocator Sub-allocator to trim.
+ */
+void pvr_bo_suballocator_trim(struct pvr_suballocator *allocator)
+{
+   simple_mtx_lock(&allocator->mtx);
+   list_for_each_entry_safe (struct pvr_bo, bo, &allocator->bos_cached, link) {
+      list_del(&bo->link);
+      pvr_bo_free(allocator->device, bo);
+   }
+   allocator->bos_cached_count = 0;
+   simple_mtx_unlock(&allocator->mtx);
+}
+
+/**
  * \brief Interface to destroy a pvr_suballocator.
  *
  * \param[in] allocator Sub-allocator to clean-up.

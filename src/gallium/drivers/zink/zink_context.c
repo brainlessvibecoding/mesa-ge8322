@@ -4850,6 +4850,13 @@ zink_flush(struct pipe_context *pctx,
             if (last->is_device_lost)
                check_device_lost(ctx);
          }
+         /* nothing is submitted, so nothing else would release what completed batches still hold,
+          * such as the memory of resources deleted after their last use; as nothing may have
+          * waited for the last batch, ask whether it has completed
+          */
+         if (last)
+            zink_screen_timeline_wait(zink_screen(pctx->screen), last->fence.batch_id, 0);
+         zink_batch_reset_completed(ctx);
       }
       if (ctx->tc && !ctx->track_renderpasses)
       tc_driver_internal_flush_notify(ctx->tc);

@@ -474,12 +474,33 @@ find_completed_batch_state(struct zink_context *ctx)
    return NULL;
 }
 
-/* recycle the completed states now, which is where deleted bindless ids come back */
+/* finish resetting the states that contexts found completed, which drops their resource references */
+static void
+reset_active_batch_states(struct zink_screen *screen)
+{
+   simple_mtx_lock(&screen->active_batch_states_lock);
+   simple_mtx_lock(&screen->free_batch_states_lock);
+   for (struct zink_batch_state *i = screen->active_batch_states, *j = i ? i->next : NULL; i; i = j, j = j ? j->next : NULL) {
+      reset_batch_state_internal(screen, i);
+      zink_batch_state_append(&screen->free_batch_states, &screen->last_free_batch_state, i);
+   }
+   screen->active_batch_states = NULL;
+   screen->last_active_batch_state = NULL;
+   simple_mtx_unlock(&screen->free_batch_states_lock);
+   simple_mtx_unlock(&screen->active_batch_states_lock);
+}
+
+/* recycle the completed states now, which is where deleted bindless ids come back;
+ * the second half of the reset normally happens after the next submit, so do it here too:
+ * without a submit, the resources the states used would stay referenced
+ */
 void
 zink_batch_reset_completed(struct zink_context *ctx)
 {
-   if (!(ctx->flags & ZINK_CONTEXT_COPY_ONLY))
-      find_completed_batch_state(ctx);
+   if (ctx->flags & ZINK_CONTEXT_COPY_ONLY)
+      return;
+   find_completed_batch_state(ctx);
+   reset_active_batch_states(zink_screen(ctx->base.screen));
 }
 
 /* find a "free" batch state */
@@ -962,16 +983,7 @@ end:
    mtx_unlock(&bs->usage.mtx);
    p_atomic_inc(&ctx->submitted_batches);
 
-   simple_mtx_lock(&screen->active_batch_states_lock);
-   simple_mtx_lock(&screen->free_batch_states_lock);
-   for (struct zink_batch_state *i = screen->active_batch_states, *j = i ? i->next : NULL; i; i = j, j = j ? j->next : NULL) {
-      reset_batch_state_internal(screen, i);
-      zink_batch_state_append(&screen->free_batch_states, &screen->last_free_batch_state, i);
-   }
-   screen->active_batch_states = NULL;
-   screen->last_active_batch_state = NULL;
-   simple_mtx_unlock(&screen->free_batch_states_lock);
-   simple_mtx_unlock(&screen->active_batch_states_lock);
+   reset_active_batch_states(screen);
 }
 
 /* called during flush */

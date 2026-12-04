@@ -104,6 +104,37 @@ release_expired_buffers_locked(struct pb_cache *mgr, struct list_head *cache,
 }
 
 /**
+ * Free the buffers that have been in the cache for longer than its timeout.
+ * Adding and reclaiming buffers do this too, but a process that does neither
+ * for a while would otherwise keep them all that time.
+ *
+ * \return the milliseconds until the next buffer expires, 0 if none is left
+ */
+unsigned
+pb_cache_release_expired(struct pb_cache *mgr)
+{
+   unsigned next = 0;
+
+   simple_mtx_lock(&mgr->mutex);
+   unsigned current_time_ms = time_get_ms(mgr);
+   for (unsigned i = 0; i < mgr->num_heaps; i++) {
+      struct list_head *cache = &mgr->buckets[i];
+
+      release_expired_buffers_locked(mgr, cache, current_time_ms);
+      if (list_is_empty(cache))
+         continue;
+
+      /* the buffers of a bucket are in the order they were added */
+      struct pb_cache_entry *entry = list_first_entry(cache, struct pb_cache_entry, head);
+      unsigned left = MAX2(entry->start_ms + mgr->msecs - current_time_ms, 1);
+      if (!next || left < next)
+         next = left;
+   }
+   simple_mtx_unlock(&mgr->mutex);
+   return next;
+}
+
+/**
  * Add a buffer to the cache. This is typically done when the buffer is
  * being released.
  */

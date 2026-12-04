@@ -2058,6 +2058,7 @@ struct zink_context {
     */
    unsigned queued_batches; //batches given to submit_queue()
    unsigned submitted_batches; //batches submit_queue() has finished: written by the flush thread
+   unsigned idle_flushes; //flushes in a row with nothing to submit
    struct zink_batch_state *free_batch_states; //unused batch states
    struct zink_batch_state *last_free_batch_state; //for appending
    bool oom_flush;

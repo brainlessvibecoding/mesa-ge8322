@@ -4857,10 +4857,18 @@ zink_flush(struct pipe_context *pctx,
          if (last)
             zink_screen_timeline_wait(zink_screen(pctx->screen), last->fence.batch_id, 0);
          zink_batch_reset_completed(ctx);
+         /* a second flush in a row with nothing to submit: the context is idle, so let the driver
+          * give back the memory it keeps for command buffers too
+          */
+         if (++ctx->idle_flushes == 2) {
+            struct zink_screen *screen = zink_screen(pctx->screen);
+            VKSCR(TrimCommandPool)(screen->dev, ctx->bs->cmdpool, 0);
+         }
       }
       if (ctx->tc && !ctx->track_renderpasses)
       tc_driver_internal_flush_notify(ctx->tc);
    } else {
+      ctx->idle_flushes = 0;
       bs = ctx->bs;
       submit_count = bs->usage.submit_count;
       if (deferred && !(flags & PIPE_FLUSH_FENCE_FD) && pfence)

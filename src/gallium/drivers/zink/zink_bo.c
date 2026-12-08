@@ -1443,8 +1443,8 @@ bo_slab_alloc(struct zink_screen *screen, unsigned mem_type_idx, unsigned entry_
    if (entry_size <= max_entry_size) {
       /* Sixteen entries a slab, from 64 KiB up to twice the size of the largest
        * possible entry: a slab of that full size for each size class in use
-       * holds a few small objects in 2 MiB, which a GPU sharing the system's
-       * memory pays for in full.
+       * would hold a few small objects in 512 KiB, which a GPU sharing the
+       * system's memory pays for in full.
        */
       slab_size = CLAMP(util_next_power_of_two(entry_size) * 16, 64 * 1024,
                         max_entry_size * 2);
@@ -1549,8 +1549,11 @@ zink_bo_init(struct zink_screen *screen)
                  total_mem / 8, offsetof(struct zink_bo, cache_entry), screen,
                  (void*)bo_destroy, (void*)bo_can_reclaim);
 
+   /* Larger buffers get their own allocation, reused through the cache: a
+    * slab of them takes up to 4 MiB however few of its entries are in use.
+    */
    if (!pb_slabs_init(&screen->pb.bo_slabs,
-                        MIN_SLAB_ORDER, 20,
+                        MIN_SLAB_ORDER, MAX_SLAB_ORDER,
                         screen->info.mem_props.memoryTypeCount, true,
                         screen,
                         bo_can_reclaim_slab,

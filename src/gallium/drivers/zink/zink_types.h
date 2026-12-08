@@ -99,6 +99,7 @@
 /* suballocator defines */
 #define NUM_SLAB_ALLOCATORS 3
 #define MIN_SLAB_ORDER 8
+#define MAX_SLAB_ORDER 18
 
 
 /* this is the spec minimum */

@@ -21,6 +21,7 @@
 #include "pco_usclib.h"
 #include "pvr_iface.h"
 #include "util/macros.h"
+#include "util/rounding.h"
 
 #include <assert.h>
 #include <stdbool.h>
@@ -587,6 +588,154 @@ static nir_def *emit_tex_sample(nir_builder *b,
 #define SMP_STATE_DW1_MINFILTER_SHIFT (38 - 32)
 #define SMP_STATE_DW1_NNCOORDS BITFIELD_BIT(49 - 32)
 
+/* In sampler word 0: dadjust (bits 0-12, the LOD bias, 5.8 with 4095 for 0),
+ * minlod (13-22) and maxlod (23-32, both 4.6), anisoctl (33-35) and mipfilter
+ * (40).
+ */
+#define SMP_STATE_DW0_DADJUST_BITS 13
+#define SMP_STATE_DADJUST_ZERO 4095
+#define SMP_STATE_DADJUST_MAX 8191
+#define SMP_STATE_DADJUST_FRAC_BITS 8
+#define SMP_STATE_DW0_MINLOD_SHIFT 13
+#define SMP_STATE_DW0_MAXLOD_SHIFT 23
+#define SMP_STATE_LOD_BITS 10
+#define SMP_STATE_LOD_FRAC_BITS 6
+#define SMP_STATE_DW1_MAXLOD_HI BITFIELD_BIT(32 - 32)
+#define SMP_STATE_DW1_ANISOCTL BITFIELD_RANGE(33 - 32, 3)
+#define SMP_STATE_DW1_MIPFILTER BITFIELD_BIT(40 - 32)
+
+static nir_def *
+insert_bits(nir_builder *b, nir_def *base, nir_def *value, unsigned offset,
+            unsigned bits)
+{
+   const uint32_t mask = BITFIELD_MASK(bits);
+
+   return nir_ior(b,
+                  nir_iand_imm(b, base, ~(mask << offset)),
+                  nir_ishl_imm(b, nir_iand_imm(b, value, mask), offset));
+}
+
+/* The sampler words of a sample at a constant LOD.
+ *
+ * The texture unit takes a sample with an LOD of its own (pplod) at a fraction
+ * of its rate. Instead the sampler's LOD range is narrowed to the LOD such a
+ * sample gets: the LOD plus the sampler's bias, plus the half that the hardware
+ * adds for nearest mipmaps before it clamps (quirk 51025), clamped to the
+ * sampler's range, all in the 4.6 format of the range. Whatever LOD the texture
+ * unit derives is then clamped to it. Unless the words are a gather's, whose
+ * footprint is bilinear, both filters become the one that LOD selects, as the
+ * texture unit picks one by its LOD before the clamp; anisotropy is off, as for
+ * a sample with an LOD of its own.
+ */
+static nir_def *smp_state_fixed_lod(nir_builder *b,
+                                    nir_def *smp_state,
+                                    float lod,
+                                    bool gather,
+                                    const struct pvr_device_info *dev_info)
+{
+   const unsigned frac = SMP_STATE_LOD_FRAC_BITS;
+   nir_def *dw0 = nir_channel(b, smp_state, 0);
+   nir_def *dw1 = nir_channel(b, smp_state, 1);
+
+   nir_def *bias =
+      nir_iadd_imm(b,
+                   nir_ubitfield_extract_imm(b, dw0, 0, SMP_STATE_DW0_DADJUST_BITS),
+                   -SMP_STATE_DADJUST_ZERO);
+   bias = nir_ishr_imm(
+      b,
+      nir_iadd_imm(b, bias, 1 << (SMP_STATE_DADJUST_FRAC_BITS - frac - 1)),
+      SMP_STATE_DADJUST_FRAC_BITS - frac);
+
+   nir_def *min_lod = nir_ubitfield_extract_imm(b,
+                                                dw0,
+                                                SMP_STATE_DW0_MINLOD_SHIFT,
+                                                SMP_STATE_LOD_BITS);
+   nir_def *max_lod = nir_ior(
+      b,
+      nir_ushr_imm(b, dw0, SMP_STATE_DW0_MAXLOD_SHIFT),
+      nir_ishl_imm(b,
+                   nir_iand_imm(b, dw1, SMP_STATE_DW1_MAXLOD_HI),
+                   32 - SMP_STATE_DW0_MAXLOD_SHIFT));
+
+   nir_def *rounding = nir_imm_int(b, 0);
+   if (PVR_HAS_QUIRK(dev_info, 51025)) {
+      rounding = nir_bcsel(b,
+                           nir_test_mask(b, dw1, SMP_STATE_DW1_MIPFILTER),
+                           nir_imm_int(b, 0),
+                           nir_imm_int(b, 1 << (frac - 1)));
+   }
+
+   /* Beyond the range of both fields; the clamp below gives the same level. */
+   lod = CLAMP(lod, -32.0f, 32.0f);
+   nir_def *level = nir_iadd_imm(b, nir_iadd(b, bias, rounding),
+                                 (int)_mesa_lroundevenf(lod * (1 << frac)));
+   level = nir_imin(b, nir_imax(b, level, min_lod), max_lod);
+
+   dw0 = insert_bits(b, dw0, level, SMP_STATE_DW0_MINLOD_SHIFT,
+                     SMP_STATE_LOD_BITS);
+   dw0 = insert_bits(b, dw0, level, SMP_STATE_DW0_MAXLOD_SHIFT,
+                     32 - SMP_STATE_DW0_MAXLOD_SHIFT);
+   dw1 = nir_ior(b,
+                 nir_iand_imm(b, dw1,
+                              ~(SMP_STATE_DW1_MAXLOD_HI | SMP_STATE_DW1_ANISOCTL)),
+                 nir_ushr_imm(b, level, 32 - SMP_STATE_DW0_MAXLOD_SHIFT));
+
+   if (!gather) {
+      /* Magnified where the LOD without the rounding is 0 or below. */
+      nir_def *magnified = nir_ige(b, rounding, level);
+      nir_def *filter = nir_bcsel(
+         b,
+         magnified,
+         nir_ubitfield_extract_imm(b, dw1, SMP_STATE_DW1_MAGFILTER_SHIFT, 2),
+         nir_ubitfield_extract_imm(b, dw1, SMP_STATE_DW1_MINFILTER_SHIFT, 2));
+
+      dw1 = insert_bits(b, dw1, filter, SMP_STATE_DW1_MAGFILTER_SHIFT, 2);
+      dw1 = insert_bits(b, dw1, filter, SMP_STATE_DW1_MINFILTER_SHIFT, 2);
+   }
+
+   smp_state = nir_vector_insert_imm(b, smp_state, dw0, 0);
+   return nir_vector_insert_imm(b, smp_state, dw1, 1);
+}
+
+/* The sampler words of a sample with a constant LOD bias: the bias added to
+ * the sampler's own, which the texture unit adds to the LOD it derives, so that
+ * the sample needs no per-pixel bias (pplod).
+ */
+static nir_def *
+smp_state_add_bias(nir_builder *b, nir_def *smp_state, float bias)
+{
+   nir_def *dw0 = nir_channel(b, smp_state, 0);
+   nir_def *dadjust =
+      nir_ubitfield_extract_imm(b, dw0, 0, SMP_STATE_DW0_DADJUST_BITS);
+
+   bias = CLAMP(bias, -32.0f, 32.0f);
+   dadjust = nir_iadd_imm(
+      b,
+      dadjust,
+      (int)_mesa_lroundevenf(bias * (1 << SMP_STATE_DADJUST_FRAC_BITS)));
+   dadjust = nir_imin(b,
+                      nir_imax(b, dadjust, nir_imm_int(b, 0)),
+                      nir_imm_int(b, SMP_STATE_DADJUST_MAX));
+
+   dw0 = insert_bits(b, dw0, dadjust, 0, SMP_STATE_DW0_DADJUST_BITS);
+   return nir_vector_insert_imm(b, smp_state, dw0, 0);
+}
+
+/* The value of a constant LOD or bias source, as a float. */
+static bool tex_src_const_float(nir_tex_instr *tex,
+                                nir_def *def,
+                                nir_tex_src_type src_type,
+                                float *value)
+{
+   nir_scalar scalar = nir_get_scalar(def, 0);
+   if (!nir_scalar_is_const(scalar))
+      return false;
+
+   *value = tex_src_is_float(tex, src_type) ? nir_scalar_as_float(scalar)
+                                            : (float)nir_scalar_as_int(scalar);
+   return !isnan(*value);
+}
+
 /* Whether a texture instruction can sample a compressed image: those are 2D
  * images of one level and layer in colour formats that are not integer.
  */
@@ -998,8 +1147,39 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
            BITSET_TEST(tex_src_set, nir_tex_src_lod) +
            BITSET_TEST(tex_src_set, nir_tex_src_ddx)) < 2);
 
+   /* A constant LOD or bias goes into the sampler words instead of the sample,
+    * in fragment shaders only: a gather of a compute shader without an LOD of
+    * its own locks up the GPU. The variant that filters the border of
+    * compressed images itself picks its filter by the sample's LOD and keeps
+    * it too.
+    */
+   const bool fbc_border_variant =
+      tex_may_sample_fbc(tex, dev_info, is_2d_view_of_3d) &&
+      (data->common.fbc_border || PCO_DEBUG(FBC_BORDER));
+   const bool lod_in_words = b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+                             !fbc_border_variant;
+   float const_lod;
+
    bool lod_set = false;
-   if (BITSET_TEST(tex_src_set, nir_tex_src_bias)) {
+   if (tex->op == nir_texop_txb && lod_in_words &&
+       BITSET_TEST(tex_src_set, nir_tex_src_bias) &&
+       tex_src_const_float(tex,
+                           tex_srcs[nir_tex_src_bias],
+                           nir_tex_src_bias,
+                           &const_lod)) {
+      smp_state = smp_state_add_bias(b, smp_state, const_lod);
+      params.smp_state = smp_state;
+      BITSET_CLEAR(tex_src_set, nir_tex_src_bias);
+   } else if (tex->op == nir_texop_txl && lod_in_words &&
+              BITSET_TEST(tex_src_set, nir_tex_src_lod) &&
+              tex_src_const_float(tex,
+                                  tex_srcs[nir_tex_src_lod],
+                                  nir_tex_src_lod,
+                                  &const_lod)) {
+      smp_state = smp_state_fixed_lod(b, smp_state, const_lod, false, dev_info);
+      params.smp_state = smp_state;
+      BITSET_CLEAR(tex_src_set, nir_tex_src_lod);
+   } else if (BITSET_TEST(tex_src_set, nir_tex_src_bias)) {
       params.lod_bias = tex_src_is_float(tex, nir_tex_src_bias)
                            ? tex_srcs[nir_tex_src_bias]
                            : nir_i2f32(b, tex_srcs[nir_tex_src_bias]);
@@ -1074,7 +1254,11 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       BITSET_CLEAR(tex_src_set, nir_tex_src_projector);
    }
 
-   if (tex->op == nir_texop_tg4) {
+   if (tex->op == nir_texop_tg4 && lod_in_words) {
+      assert(!lod_set);
+      smp_state = smp_state_fixed_lod(b, smp_state, 0.0f, true, dev_info);
+      params.smp_state = smp_state;
+   } else if (tex->op == nir_texop_tg4) {
       assert(!lod_set);
       params.lod_replace = nir_imm_int(b, 0);
       lod_set = true;

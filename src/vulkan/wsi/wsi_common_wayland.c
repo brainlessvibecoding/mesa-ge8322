@@ -218,6 +218,8 @@ struct wsi_wl_swapchain {
    struct {
       mtx_t lock; /* protects all members */
       uint64_t max_completed;
+      /* The largest ID present wait reported complete without seeing it. */
+      uint64_t max_assumed_completed;
       uint64_t max_forward_progress_present_id;
       uint64_t max_present_id;
       uint64_t prev_max_present_id;
@@ -2890,7 +2892,8 @@ wsi_wl_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
       if (err != thrd_success)
          return VK_ERROR_OUT_OF_DATE_KHR;
 
-      bool completed = chain->present_ids.max_completed >= present_id;
+      bool completed = chain->present_ids.max_completed >= present_id ||
+                       chain->present_ids.max_assumed_completed >= present_id;
       mtx_unlock(&chain->present_ids.lock);
 
       if (completed)
@@ -2915,6 +2918,18 @@ retry:
             /* Retry the wait, but now without any workaround. */
             if (timeout_result == VK_TIMEOUT)
                goto retry;
+         }
+
+         /* Once reported complete, the ID must stay complete for later
+          * waits, including those with a timeout of 0. */
+         if (timeout_result == VK_SUCCESS) {
+            err = mtx_lock(&chain->present_ids.lock);
+            if (err != thrd_success)
+               return VK_ERROR_OUT_OF_DATE_KHR;
+
+            chain->present_ids.max_assumed_completed =
+               MAX2(chain->present_ids.max_assumed_completed, present_id);
+            mtx_unlock(&chain->present_ids.lock);
          }
          return timeout_result;
       }

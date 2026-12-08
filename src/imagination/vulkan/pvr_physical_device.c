@@ -258,6 +258,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_shader_subgroup_ballot = true,
       .EXT_shader_subgroup_vote = true,
       .EXT_subgroup_size_control = true,
+      .EXT_swapchain_maintenance1 = PVR_USE_WSI_PLATFORM,
       .EXT_texel_buffer_alignment = true,
       .EXT_tooling_info = true,
       .EXT_transform_feedback = true,

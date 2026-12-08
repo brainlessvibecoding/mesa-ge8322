@@ -200,8 +200,14 @@ VkResult pvr_spm_scratch_buffer_get_buffer(
     * Thus we can safely use the same scratch buffer across multiple
     * framebuffers as the scratch buffer is only used during PRs and only one PR
     * can ever be executed at any one time.
+    *
+    * A PR lays out its stores by its own framebuffer size from the start of
+    * the buffer, so a smaller framebuffer can use a larger buffer as well; but
+    * at most twice its size, so a large buffer is not kept alive by the small
+    * framebuffers that come after it.
     */
-   if (store->head_ref && store->head_ref->size == size) {
+   if (store->head_ref && store->head_ref->size >= size &&
+       store->head_ref->size / 2 <= size) {
       buffer = store->head_ref;
    } else {
       VkResult result;

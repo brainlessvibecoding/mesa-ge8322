@@ -85,8 +85,39 @@ static bool pvr_image_ds_uses_stride(const struct pvr_device_info *dev_info,
              util_next_power_of_two(extent->height);
 }
 
+/* Twiddled, a colour image takes the power of two size in each direction as
+ * well: the texture of a 720x1440 window the memory of 1024x2048. The texture
+ * unit samples an image with a stride and the PBE writes one, so an image of
+ * one level, layer and sample gets a stride when twiddling would take half as
+ * much memory again. Storage images stay twiddled, as image atomics compute
+ * twiddled addresses, and so do block-compressed ones.
+ */
+static bool pvr_image_color_uses_stride(const struct pvr_image *image,
+                                        unsigned pbe_stride_align)
+{
+   const VkExtent3D *extent = &image->vk.extent;
+
+   if (image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.mip_levels != 1 ||
+       image->vk.array_layers != 1 ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT) {
+      return false;
+   }
+
+   if (vk_format_is_depth_or_stencil(image->vk.format) ||
+       vk_format_is_compressed(image->vk.format) ||
+       (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+      return false;
+   }
+
+   return 2 * (uint64_t)util_next_power_of_two(extent->width) *
+             util_next_power_of_two(extent->height) >=
+          3 * (uint64_t)align(extent->width, pbe_stride_align) *
+             extent->height;
+}
+
 static void pvr_image_init_memlayout(const struct pvr_device_info *dev_info,
-                                     struct pvr_image *image)
+                                     struct pvr_image *image,
+                                     unsigned pbe_stride_align)
 {
    switch (image->vk.tiling) {
    default:
@@ -94,7 +125,8 @@ static void pvr_image_init_memlayout(const struct pvr_device_info *dev_info,
    case VK_IMAGE_TILING_OPTIMAL:
       if (image->vk.wsi_legacy_scanout ||
           vk_format_get_ycbcr_info(image->vk.format) ||
-          pvr_image_ds_uses_stride(dev_info, image))
+          pvr_image_ds_uses_stride(dev_info, image) ||
+          pvr_image_color_uses_stride(image, pbe_stride_align))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
       else if (image->vk.image_type == VK_IMAGE_TYPE_3D)
          image->memlayout = PVR_MEMLAYOUT_3DTWIDDLED;
@@ -611,7 +643,9 @@ VkResult pvr_image_init(struct pvr_device *device,
       assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
    }
 
-   pvr_image_init_memlayout(&device->pdevice->dev_info, image);
+   pvr_image_init_memlayout(&device->pdevice->dev_info,
+                            image,
+                            pbe_stride_align);
    pvr_image_init_physical_extent(&device->pdevice->dev_info,
                                   image,
                                   pCreateInfo,

@@ -80,6 +80,13 @@ bool pco_end(pco_shader *shader)
       }
    } else if (shader->stage == MESA_SHADER_GEOMETRY) {
       last_instr = pco_uvsw_endtask(&b);
+   } else if (shader->stage == MESA_SHADER_FRAGMENT &&
+              !pco_ref_is_null(entry->emc)) {
+      /* A fragment task with conditional execution that ends on its last
+       * instruction, the pixel output write, leaves samples of some pixels
+       * stale or wrong when it runs per sample; ending on a nop does not.
+       */
+      last_instr = NULL;
    }
 
    end_task(&b, last_instr);

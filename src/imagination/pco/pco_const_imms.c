@@ -382,22 +382,24 @@ bool pco_const_imms(pco_shader *shader)
          pco_ref const_reg =
             pco_ref_hwreg(const_reg_def->idx, PCO_REG_CLASS_CONST);
 
+         pco_instr *new_instr;
          if (neg) {
-            pco_fneg(&b, dest, const_reg);
+            new_instr = pco_fneg(&b, dest, const_reg);
          } else if (!const_reg_def->flr && !const_reg_def->neg) {
-            pco_mov(&b, dest, const_reg);
+            new_instr = pco_mov(&b, dest, const_reg);
          } else if (!const_reg_def->flr && const_reg_def->neg) {
-            pco_fneg(&b, dest, const_reg);
+            new_instr = pco_fneg(&b, dest, const_reg);
          } else if (const_reg_def->flr && !const_reg_def->neg) {
-            pco_fflr(&b, dest, const_reg);
+            new_instr = pco_fflr(&b, dest, const_reg);
          } else {
             /* TODO: use floor and neg mods when support for > 1 is added. */
             const_reg = pco_ref_flr(const_reg);
             const_reg = pco_ref_neg(const_reg);
 
-            pco_fadd(&b, dest, const_reg, pco_zero);
+            new_instr = pco_fadd(&b, dest, const_reg, pco_zero);
          }
 
+         pco_instr_set_exec_cnd(new_instr, pco_instr_get_exec_cnd(instr));
          pco_instr_delete(instr);
          progress = true;
       }

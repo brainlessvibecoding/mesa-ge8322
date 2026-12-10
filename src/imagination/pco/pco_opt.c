@@ -182,7 +182,10 @@ static inline bool pco_opt_prep_mods(pco_shader *shader,
          }
 
          pco_builder b = pco_builder_create(func, pco_cursor_before_instr(mod));
-         pco_instr *mov = pco_mov(&b, mod->dest[0], src);
+         pco_instr *mov = pco_mov(&b,
+                                  mod->dest[0],
+                                  src,
+                                  .exec_cnd = pco_instr_get_exec_cnd(mod));
          util_dynarray_append(&ctx->mods, mov);
          pco_instr_delete(mod);
 

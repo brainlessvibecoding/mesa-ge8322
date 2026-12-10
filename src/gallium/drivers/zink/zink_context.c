@@ -4852,10 +4852,12 @@ zink_flush(struct pipe_context *pctx,
          }
          /* nothing is submitted, so nothing else would release what completed batches still hold,
           * such as the memory of resources deleted after their last use; as nothing may have
-          * waited for the last batch, ask whether it has completed
+          * waited for them, and the last one may still be running when a delete follows a submit,
+          * ask the timeline how far the GPU has got
           */
-         if (last)
-            zink_screen_timeline_wait(zink_screen(pctx->screen), last->fence.batch_id, 0);
+         uint64_t completed;
+         if (VKSCR(GetSemaphoreCounterValue)(screen->dev, screen->sem, &completed) == VK_SUCCESS)
+            zink_screen_update_last_finished(screen, completed);
          zink_batch_reset_completed(ctx);
          /* a second flush in a row with nothing to submit: the context is idle, so let the driver
           * give back the memory it keeps for command buffers too

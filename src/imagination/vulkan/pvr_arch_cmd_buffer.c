@@ -5688,6 +5688,68 @@ pvr_can_pbe_resolve_attachment(const struct pvr_device_info *dev_info,
    return pvr_arch_format_is_pbe_downscalable(dev_info, vk_format);
 }
 
+/* The samples a render renders its single sampled attachments with
+ * (VK_EXT_multisampled_render_to_single_sampled), or 0.
+ */
+static uint32_t pvr_rendering_msrtss_samples(const VkRenderingInfo *info)
+{
+   const VkMultisampledRenderToSingleSampledInfoEXT *msrtss =
+      vk_find_struct_const(info->pNext,
+                           MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT);
+
+   if (!msrtss || !msrtss->multisampledRenderToSingleSampledEnable)
+      return 0;
+
+   return msrtss->rasterizationSamples;
+}
+
+/* Whether the render renders to the attachment with more samples than it
+ * has: then the attachment is loaded into all of them and resolved where the
+ * render stores it.
+ */
+static bool
+pvr_rendering_attachment_is_msrtss(uint32_t msrtss_samples,
+                                   const VkRenderingAttachmentInfo *info)
+{
+   if (msrtss_samples < 2 || !info || !info->imageView)
+      return false;
+
+   VK_FROM_HANDLE(pvr_image_view, iview, info->imageView);
+
+   return iview->vk.image->samples == VK_SAMPLE_COUNT_1_BIT;
+}
+
+static bool pvr_rendering_msrtss_loads(const VkRenderingInfo *rendering_info,
+                                       const VkRenderingAttachmentInfo *info)
+{
+   if (pvr_rendering_ends_at_suspend(rendering_info) &&
+       (rendering_info->flags & VK_RENDERING_RESUMING_BIT)) {
+      return true;
+   }
+
+   return info->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+}
+
+static bool
+pvr_rendering_msrtss_resolves(const VkRenderingInfo *rendering_info,
+                              const VkRenderingAttachmentInfo *info)
+{
+   if (pvr_rendering_ends_at_suspend(rendering_info) &&
+       (rendering_info->flags & VK_RENDERING_SUSPENDING_BIT)) {
+      return true;
+   }
+
+   return info->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+}
+
+/* The layers of the multisampled image a render keeps a single sampled
+ * attachment in.
+ */
+static uint32_t pvr_rendering_layer_count(const VkRenderingInfo *info)
+{
+   return info->viewMask ? util_last_bit(info->viewMask) : info->layerCount;
+}
+
 static void pvr_dynamic_render_barrier_render_destroy(
    const struct pvr_device *device,
    struct pvr_renderpass_hwsetup_render *barrier_render)
@@ -5832,8 +5894,10 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
    const VkRenderingInfo *pRenderingInfo,
    struct pvr_dynamic_render_info *dr_info,
    uint32_t *attach_idx,
-   struct pvr_render_state_key *rstate_key)
+   struct pvr_render_state_key *rstate_key,
+   bool *const msrtss_loaded)
 {
+   const uint32_t msrtss_samples = pvr_rendering_msrtss_samples(pRenderingInfo);
    VkFormat attachment_formats[pRenderingInfo->colorAttachmentCount];
    uint32_t mrt_attachment_map[pRenderingInfo->colorAttachmentCount];
    uint32_t mrt_count = 0, eot_mrt_count = 0, eot_mrt_idx = 0,
@@ -5885,6 +5949,9 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
       /* We have an output color attachment */
       image = pvr_image_view_get_image(iview);
 
+      const bool msrtss =
+         pvr_rendering_attachment_is_msrtss(msrtss_samples, attachment_info);
+
       state->render_pass_info.attachments[cur_attach_idx] = iview;
       rstate_key->height = MIN2(rstate_key->height, image->vk.extent.height);
       rstate_key->width = MIN2(rstate_key->width, image->vk.extent.width);
@@ -5894,7 +5961,7 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
 
       attachment->index = cur_attach_idx;
       attachment->vk_format = iview->vk.view_format;
-      attachment->sample_count = image->vk.samples;
+      attachment->sample_count = msrtss ? msrtss_samples : image->vk.samples;
       attachment->resolve_target = VK_ATTACHMENT_UNUSED;
       attachment->load_op = attachment_info->loadOp;
 
@@ -5918,6 +5985,19 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
       }
 
       attachment->resolve_mode = attachment_info->resolveMode;
+
+      /* The samples stay on chip, unless the transfer resolves them. */
+      if (msrtss) {
+         attachment->store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+
+         if (!pvr_rendering_msrtss_resolves(pRenderingInfo, attachment_info))
+            attachment->resolve_mode = VK_RESOLVE_MODE_NONE;
+         else if (vk_format_is_int(iview->vk.view_format))
+            attachment->resolve_mode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+         else
+            attachment->resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      }
+
       attachment->stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       attachment->stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
       attachment->stencil_resolve_mode = VK_RESOLVE_MODE_NONE;
@@ -5926,8 +6006,39 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
       attachment->is_pbe_downscalable = pvr_can_pbe_resolve_attachment(
          &cmd_buffer->device->pdevice->dev_info,
          iview->vk.view_format,
-         attachment_info->resolveMode,
+         attachment->resolve_mode,
          pRenderingInfo->layerCount == 1 && !pRenderingInfo->viewMask);
+
+      if (msrtss && attachment->resolve_mode &&
+          !attachment->is_pbe_downscalable) {
+         struct pvr_image_view *msrtss_iview;
+
+         result = pvr_cmd_buffer_create_msrtss_view(
+            cmd_buffer,
+            iview,
+            msrtss_samples,
+            pvr_rendering_layer_count(pRenderingInfo),
+            &msrtss_iview);
+         if (result != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmd_buffer->vk, result);
+            goto err_free_color_attachments;
+         }
+
+         if (attachment->load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
+            result = pvr_msrtss_load(cmd_buffer,
+                                     &pRenderingInfo->renderArea,
+                                     iview,
+                                     msrtss_iview);
+            if (result != VK_SUCCESS) {
+               vk_command_buffer_set_error(&cmd_buffer->vk, result);
+               goto err_free_color_attachments;
+            }
+
+            *msrtss_loaded = true;
+         }
+
+         state->render_pass_info.attachments[cur_attach_idx] = msrtss_iview;
+      }
 
       dr_info->color_attachments[i].index_color = cur_attach_idx;
       dr_info->hw_render.sample_count =
@@ -5941,7 +6052,9 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
          struct pvr_render_pass_attachment *resolve_attach =
             &dr_info->attachments[resolve_attach_idx];
          struct pvr_image_view *resolve_iview =
-            pvr_image_view_from_handle(attachment_info->resolveImageView);
+            msrtss
+               ? iview
+               : pvr_image_view_from_handle(attachment_info->resolveImageView);
 
          assert(resolve_iview &&
                 resolve_attach_idx <= dr_info->attachment_count);
@@ -6240,10 +6353,34 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
                                   pRenderingInfo->pStencilAttachment->imageView;
    const bool has_depth_iview = pRenderingInfo->pDepthAttachment &&
                                 pRenderingInfo->pDepthAttachment->imageView;
+   const uint32_t msrtss_samples = pvr_rendering_msrtss_samples(pRenderingInfo);
+   const VkRenderingAttachmentInfo *const ds_info =
+      has_depth_iview     ? pRenderingInfo->pDepthAttachment
+      : has_stencil_iview ? pRenderingInfo->pStencilAttachment
+                          : NULL;
+   const bool ds_msrtss =
+      pvr_rendering_attachment_is_msrtss(msrtss_samples, ds_info);
+   const bool ds_msrtss_load =
+      ds_msrtss &&
+      ((has_depth_iview && pvr_rendering_msrtss_loads(
+                              pRenderingInfo,
+                              pRenderingInfo->pDepthAttachment)) ||
+       (has_stencil_iview && pvr_rendering_msrtss_loads(
+                                pRenderingInfo,
+                                pRenderingInfo->pStencilAttachment)));
+   const bool ds_msrtss_resolve =
+      ds_msrtss &&
+      ((has_depth_iview && pvr_rendering_msrtss_resolves(
+                              pRenderingInfo,
+                              pRenderingInfo->pDepthAttachment)) ||
+       (has_stencil_iview && pvr_rendering_msrtss_resolves(
+                                pRenderingInfo,
+                                pRenderingInfo->pStencilAttachment)));
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_device *device = cmd_buffer->device;
    struct pvr_dynamic_render_info *dr_info;
    struct usc_mrt_setup *mrt_setup;
+   bool msrtss_loaded = false;
    uint32_t attach_idx = 0;
    VkResult result;
 
@@ -6266,11 +6403,15 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
 
       if (attachment_info->resolveMode && attachment_info->resolveImageView)
          dr_info->attachment_count++;
+      else if (pvr_rendering_attachment_is_msrtss(msrtss_samples,
+                                                  attachment_info) &&
+               pvr_rendering_msrtss_resolves(pRenderingInfo, attachment_info))
+         dr_info->attachment_count++;
    }
 
    dr_info->attachment_count += has_depth_iview || has_stencil_iview;
    dr_info->attachment_count += has_depth_resolve_iview ||
-                                has_stencil_resolve_iview;
+                                has_stencil_resolve_iview || ds_msrtss_resolve;
    dr_info->mrt_setup = mrt_setup;
 
    *rstate_key = (struct pvr_render_state_key){
@@ -6373,6 +6514,62 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
       ds_attach->resolve_target = VK_ATTACHMENT_UNUSED;
 
       state->render_pass_info.attachments[attach_idx] = iview;
+
+      /* The depth and stencil samples stay on chip unless the render loads
+       * or stores them, which it does in memory through the ZLS.
+       */
+      if (ds_msrtss) {
+         ds_attach->sample_count = msrtss_samples;
+
+         if (ds_msrtss_resolve) {
+            if (has_depth_iview) {
+               ds_attach->resolve_mode =
+                  pRenderingInfo->pDepthAttachment->resolveMode
+                     ? pRenderingInfo->pDepthAttachment->resolveMode
+                     : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+            }
+
+            if (has_stencil_iview) {
+               ds_attach->stencil_resolve_mode =
+                  pRenderingInfo->pStencilAttachment->resolveMode
+                     ? pRenderingInfo->pStencilAttachment->resolveMode
+                     : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+            }
+         } else {
+            ds_attach->resolve_mode = VK_RESOLVE_MODE_NONE;
+            ds_attach->stencil_resolve_mode = VK_RESOLVE_MODE_NONE;
+         }
+
+         if (ds_msrtss_load || ds_msrtss_resolve) {
+            struct pvr_image_view *msrtss_iview;
+
+            result = pvr_cmd_buffer_create_msrtss_view(
+               cmd_buffer,
+               iview,
+               msrtss_samples,
+               pvr_rendering_layer_count(pRenderingInfo),
+               &msrtss_iview);
+            if (result != VK_SUCCESS) {
+               vk_command_buffer_set_error(&cmd_buffer->vk, result);
+               goto err_free_cmd_buffer_clear_values;
+            }
+
+            if (ds_msrtss_load) {
+               result = pvr_msrtss_load(cmd_buffer,
+                                        &pRenderingInfo->renderArea,
+                                        iview,
+                                        msrtss_iview);
+               if (result != VK_SUCCESS) {
+                  vk_command_buffer_set_error(&cmd_buffer->vk, result);
+                  goto err_free_cmd_buffer_clear_values;
+               }
+
+               msrtss_loaded = true;
+            }
+
+            state->render_pass_info.attachments[attach_idx] = msrtss_iview;
+         }
+      }
       rstate_key->height = MIN2(rstate_key->height, image->vk.extent.height);
       rstate_key->width = MIN2(rstate_key->width, image->vk.extent.width);
 
@@ -6415,7 +6612,9 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
 
          ds_attach->resolve_target = attach_idx;
 
-         if (has_depth_resolve_iview) {
+         if (ds_msrtss) {
+            resolve_iview = iview;
+         } else if (has_depth_resolve_iview) {
             resolve_iview = pvr_image_view_from_handle(
                pRenderingInfo->pDepthAttachment->resolveImageView);
          } else if (has_stencil_resolve_iview) {
@@ -6450,10 +6649,22 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
                                                            pRenderingInfo,
                                                            dr_info,
                                                            &attach_idx,
-                                                           rstate_key);
+                                                           rstate_key,
+                                                           &msrtss_loaded);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
       goto err_free_cmd_buffer_clear_values;
+   }
+
+   /* The render loads what the transfer copied. */
+   if (msrtss_loaded) {
+      result = pvr_cmd_buffer_insert_barrier_event(cmd_buffer,
+                                                   PVR_PIPELINE_STAGE_TRANSFER_BIT,
+                                                   PVR_PIPELINE_STAGE_FRAG_BIT);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd_buffer->vk, result);
+         goto err_free_cmd_buffer_clear_values;
+      }
    }
 
    if (rstate_key->height == UINT32_MAX) {

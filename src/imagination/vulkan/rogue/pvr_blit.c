@@ -2118,67 +2118,30 @@ static VkResult pvr_clear_color_attachment_static_create_consts_buffer(
    return VK_SUCCESS;
 }
 
-static VkResult pvr_clear_color_attachment_static(
-   struct pvr_cmd_buffer *cmd_buffer,
-   const struct usc_mrt_resource *mrt_resource,
-   VkFormat format,
-   uint32_t clear_color[static const PVR_CLEAR_COLOR_ARRAY_SIZE],
-   uint32_t template_idx,
-   uint32_t stencil,
-   bool vs_has_rt_id_output)
+/* Emits the state of an object that runs a clear attachment program, once per
+ * pixel or once per sample, with the constants in const_shareds_buffer.
+ */
+static VkResult
+pvr_clear_emit_static_program(struct pvr_cmd_buffer *cmd_buffer,
+                              uint32_t program_idx,
+                              bool per_sample,
+                              struct pvr_suballoc_bo *const_shareds_buffer,
+                              uint32_t template_idx,
+                              uint32_t stencil,
+                              bool vs_has_rt_id_output)
 {
    struct pvr_device *device = cmd_buffer->device;
-   ASSERTED const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
-   ASSERTED const bool has_eight_output_registers =
-      PVR_HAS_FEATURE(dev_info, eight_output_registers);
    const struct pvr_device_static_clear_state *dev_clear_state =
       device->static_clear_state;
-   const bool uses_tile_buffer = mrt_resource->type ==
-                                 USC_MRT_RESOURCE_TYPE_MEMORY;
    const struct pvr_pds_clear_attachment_program_info *clear_attachment_program;
    struct pvr_pds_pixel_shader_sa_program texture_program;
    uint32_t pds_state[PVR_PDS_STATE_LENGTH];
    struct pvr_suballoc_bo *pds_texture_program_bo;
    struct pvr_static_clear_ppp_template template;
-   struct pvr_suballoc_bo *const_shareds_buffer;
    uint64_t pds_texture_program_addr;
    struct pvr_suballoc_bo *pvr_bo;
-   uint32_t tile_buffer_idx = 0;
-   uint32_t out_reg_count;
-   uint32_t output_offset;
-   uint32_t program_idx;
    uint32_t *buffer;
    VkResult result;
-
-   out_reg_count =
-      DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(format), 4U);
-
-   if (uses_tile_buffer) {
-      tile_buffer_idx = mrt_resource->mem.tile_buffer;
-      output_offset = mrt_resource->mem.offset_dw;
-   } else {
-      output_offset = mrt_resource->reg.output_reg;
-   }
-
-   assert(has_eight_output_registers || out_reg_count + output_offset <= 4);
-
-   struct pvr_clear_attach_props props = {
-      .dword_count = out_reg_count,
-      .offset = output_offset,
-      .uses_tile_buffer = uses_tile_buffer,
-   };
-
-   program_idx = pvr_uscgen_clear_attach_index(&props);
-
-   result = pvr_clear_color_attachment_static_create_consts_buffer(
-      cmd_buffer,
-      &props,
-      clear_color,
-      uses_tile_buffer,
-      tile_buffer_idx,
-      &const_shareds_buffer);
-   if (result != VK_SUCCESS)
-      return result;
 
    texture_program =
       (struct pvr_pds_pixel_shader_sa_program){ .num_texture_dma_kicks = 1,
@@ -2220,7 +2183,9 @@ static VkResult pvr_clear_color_attachment_static(
    pvr_csb_pack (&pds_state[PVR_STATIC_CLEAR_PPP_PDS_TYPE_SHADERBASE],
                  TA_STATE_PDS_SHADERBASE,
                  shaderbase) {
-      shaderbase.addr = clear_attachment_program->pixel_program_offset;
+      shaderbase.addr =
+         per_sample ? clear_attachment_program->sample_pixel_program_offset
+                    : clear_attachment_program->pixel_program_offset;
    }
 
    pvr_csb_pack (&pds_state[PVR_STATIC_CLEAR_PPP_PDS_TYPE_TEXUNICODEBASE],
@@ -2289,6 +2254,106 @@ static VkResult pvr_clear_color_attachment_static(
    list_add(&pvr_bo->link, &cmd_buffer->bo_list);
 
    return VK_SUCCESS;
+}
+
+static VkResult pvr_clear_color_attachment_static(
+   struct pvr_cmd_buffer *cmd_buffer,
+   const struct usc_mrt_resource *mrt_resource,
+   VkFormat format,
+   uint32_t clear_color[static const PVR_CLEAR_COLOR_ARRAY_SIZE],
+   uint32_t template_idx,
+   uint32_t stencil,
+   bool vs_has_rt_id_output,
+   bool keep_samples)
+{
+   ASSERTED const struct pvr_device_info *dev_info =
+      &cmd_buffer->device->pdevice->dev_info;
+   ASSERTED const bool has_eight_output_registers =
+      PVR_HAS_FEATURE(dev_info, eight_output_registers);
+   const bool uses_tile_buffer = mrt_resource->type ==
+                                 USC_MRT_RESOURCE_TYPE_MEMORY;
+   struct pvr_suballoc_bo *const_shareds_buffer;
+   uint32_t tile_buffer_idx = 0;
+   uint32_t out_reg_count;
+   uint32_t output_offset;
+   uint32_t program_idx;
+   VkResult result;
+
+   out_reg_count =
+      DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(format), 4U);
+
+   if (uses_tile_buffer) {
+      tile_buffer_idx = mrt_resource->mem.tile_buffer;
+      output_offset = mrt_resource->mem.offset_dw;
+   } else {
+      output_offset = mrt_resource->reg.output_reg;
+   }
+
+   assert(has_eight_output_registers || out_reg_count + output_offset <= 4);
+
+   /* Run once per sample, a clear keeps the samples of the other render
+    * targets apart. A tile buffer clear leaves the output registers to such
+    * an object, which pvr_clear_attachments() draws after it.
+    */
+   struct pvr_clear_attach_props props = {
+      .dword_count = out_reg_count,
+      .offset = output_offset,
+      .uses_tile_buffer = uses_tile_buffer,
+      .keep_output_regs = keep_samples && uses_tile_buffer,
+   };
+
+   program_idx = pvr_uscgen_clear_attach_index(&props);
+
+   result = pvr_clear_color_attachment_static_create_consts_buffer(
+      cmd_buffer,
+      &props,
+      clear_color,
+      uses_tile_buffer,
+      tile_buffer_idx,
+      &const_shareds_buffer);
+   if (result != VK_SUCCESS)
+      return result;
+
+   return pvr_clear_emit_static_program(cmd_buffer,
+                                        program_idx,
+                                        keep_samples && !uses_tile_buffer,
+                                        const_shareds_buffer,
+                                        template_idx,
+                                        stencil,
+                                        vs_has_rt_id_output);
+}
+
+/* Rewrites the first output register of each sample with its own value: the
+ * tile is written out only at pixels where an output register was written.
+ */
+static VkResult
+pvr_clear_touch_output_regs_static(struct pvr_cmd_buffer *cmd_buffer,
+                                   bool vs_has_rt_id_output)
+{
+   const uint32_t clear_color[PVR_CLEAR_COLOR_ARRAY_SIZE] = { 0 };
+   struct pvr_clear_attach_props props = {
+      .uses_tile_buffer = true,
+   };
+   struct pvr_suballoc_bo *const_shareds_buffer;
+   VkResult result;
+
+   result = pvr_clear_color_attachment_static_create_consts_buffer(
+      cmd_buffer,
+      &props,
+      clear_color,
+      false,
+      0,
+      &const_shareds_buffer);
+   if (result != VK_SUCCESS)
+      return result;
+
+   return pvr_clear_emit_static_program(cmd_buffer,
+                                        pvr_uscgen_clear_attach_index(&props),
+                                        true,
+                                        const_shareds_buffer,
+                                        VK_IMAGE_ASPECT_COLOR_BIT,
+                                        0,
+                                        vs_has_rt_id_output);
 }
 
 static void
@@ -2513,8 +2578,20 @@ VkResult pvr_bind_unbound_deferred_clear(
    return VK_SUCCESS;
 }
 
-/* Draws the rectangles of a clear with the object state emitted last, and
- * defers the layers that the sub command cannot draw.
+/* Whether a clear must keep the samples of the other render targets apart: a
+ * shader run once for the samples of a pixel gives them all the output
+ * registers of one.
+ */
+static bool
+pvr_clear_keeps_samples(const struct pvr_renderpass_hwsetup_render *hw_render,
+                        const struct usc_mrt_setup *mrt_setup)
+{
+   return hw_render->sample_count > 1 && mrt_setup->num_render_targets > 1;
+}
+
+/* Draws the rectangles of a clear with the object state emitted last. The
+ * layers that the sub command cannot draw are deferred with attachment, if
+ * any.
  */
 static VkResult pvr_clear_draw_rects(struct pvr_cmd_buffer *cmd_buffer,
                                      const VkClearAttachment *attachment,
@@ -2590,12 +2667,15 @@ static VkResult pvr_clear_draw_rects(struct pvr_cmd_buffer *cmd_buffer,
       if (!PVR_HAS_FEATURE(dev_info, gs_rta_support) &&
           (clear_rect->baseArrayLayer != 0 || clear_rect->layerCount > 1) &&
           !sub_cmd->layered) {
-         result = pvr_add_deferred_rta_clear(cmd_buffer,
-                                             attachment,
-                                             clear_rect,
-                                             is_render_init);
-         if (result != VK_SUCCESS)
-            return result;
+         /* The clear of the other layers draws its own objects. */
+         if (attachment) {
+            result = pvr_add_deferred_rta_clear(cmd_buffer,
+                                                attachment,
+                                                clear_rect,
+                                                is_render_init);
+            if (result != VK_SUCCESS)
+               return result;
+         }
 
          if (clear_rect->baseArrayLayer != 0 && !layered_clear)
             continue;
@@ -2756,6 +2836,11 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
    if (vs_has_rt_id_output)
       vs_output_size_in_bytes += PVR_DW_TO_BYTES(1);
 
+   /* Whether a tile buffer clear left the output registers to an object run
+    * once per sample.
+    */
+   bool touch_output_regs = false;
+
    for (uint32_t i = 0; i < attachment_count; i++) {
       const VkClearAttachment *attachment = &attachments[i];
       VkResult result;
@@ -2765,6 +2850,7 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          uint32_t packed_clear_color[PVR_CLEAR_COLOR_ARRAY_SIZE];
          struct pvr_renderpass_hwsetup_render *hw_render;
          const struct usc_mrt_resource *mrt_resource;
+         const struct usc_mrt_setup *mrt_setup;
          uint32_t global_attachment_idx;
          uint32_t local_attachment_idx;
          VkFormat format;
@@ -2781,8 +2867,8 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
           * exclusive to a non dynamic rendering path.
           */
          if (is_render_init) {
-            mrt_resource =
-               &hw_render->init_setup.mrt_resources[local_attachment_idx];
+            mrt_setup = &hw_render->init_setup;
+            mrt_resource = &mrt_setup->mrt_resources[local_attachment_idx];
 
             assert(local_attachment_idx < hw_render->color_init_count);
             global_attachment_idx =
@@ -2790,15 +2876,16 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          } else if (cmd_buffer->state.current_sub_cmd->is_dynamic_render) {
             const struct pvr_dynamic_render_info *dr_info = pass_info->dr_info;
 
-            mrt_resource =
-               &dr_info->mrt_setup->mrt_resources[local_attachment_idx];
+            mrt_setup = dr_info->mrt_setup;
+            mrt_resource = &mrt_setup->mrt_resources[local_attachment_idx];
             global_attachment_idx =
                dr_info->color_attachments[local_attachment_idx].index_color;
          } else {
             struct pvr_render_subpass *sub_pass =
                &pass->subpasses[hw_pass->index];
 
-            mrt_resource = &hw_pass->setup.mrt_resources[local_attachment_idx];
+            mrt_setup = &hw_pass->setup;
+            mrt_resource = &mrt_setup->mrt_resources[local_attachment_idx];
 
             assert(local_attachment_idx < sub_pass->color_count);
             global_attachment_idx =
@@ -2823,13 +2910,18 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
                                 attachment->clearValue.color,
                                 packed_clear_color);
 
+         const bool keep_samples = pvr_clear_keeps_samples(hw_render, mrt_setup);
+         touch_output_regs |=
+            keep_samples && mrt_resource->type == USC_MRT_RESOURCE_TYPE_MEMORY;
+
          result = pvr_clear_color_attachment_static(cmd_buffer,
                                                     mrt_resource,
                                                     format,
                                                     packed_clear_color,
                                                     VK_IMAGE_ASPECT_COLOR_BIT,
                                                     0,
-                                                    vs_has_rt_id_output);
+                                                    vs_has_rt_id_output,
+                                                    keep_samples);
          if (result != VK_SUCCESS)
             return;
       } else if (pass && hw_pass->z_replicate != -1 &&
@@ -2843,11 +2935,20 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          uint32_t packed_clear_color[PVR_CLEAR_COLOR_ARRAY_SIZE];
          const struct usc_mrt_resource *mrt_resource;
 
+         const struct pvr_renderpass_hwsetup_render *hw_render =
+            pvr_arch_pass_info_get_hw_render(pass_info,
+                                             pass_info->current_hw_subpass);
+
          mrt_resource = &hw_pass->setup.mrt_resources[hw_pass->z_replicate];
 
          pvr_get_hw_clear_color(VK_FORMAT_R32_SFLOAT,
                                 clear_color,
                                 packed_clear_color);
+
+         const bool keep_samples =
+            pvr_clear_keeps_samples(hw_render, &hw_pass->setup);
+         touch_output_regs |=
+            keep_samples && mrt_resource->type == USC_MRT_RESOURCE_TYPE_MEMORY;
 
          result = pvr_clear_color_attachment_static(cmd_buffer,
                                                     mrt_resource,
@@ -2855,7 +2956,8 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
                                                     packed_clear_color,
                                                     template_idx,
                                                     stencil,
-                                                    vs_has_rt_id_output);
+                                                    vs_has_rt_id_output,
+                                                    keep_samples);
          if (result != VK_SUCCESS)
             return;
       } else {
@@ -2908,6 +3010,25 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
                                     depth);
       if (result != VK_SUCCESS)
          return;
+   }
+
+   if (touch_output_regs) {
+      VkResult result;
+
+      result =
+         pvr_clear_touch_output_regs_static(cmd_buffer, vs_has_rt_id_output);
+      if (result != VK_SUCCESS)
+         return;
+
+      pvr_clear_draw_rects(cmd_buffer,
+                           NULL,
+                           rect_count,
+                           rects,
+                           is_render_init,
+                           layered_clear,
+                           vs_has_rt_id_output,
+                           vs_output_size_in_bytes,
+                           1.0f);
    }
 }
 

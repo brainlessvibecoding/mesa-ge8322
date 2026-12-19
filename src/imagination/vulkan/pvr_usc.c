@@ -1328,8 +1328,9 @@ pco_shader *pvr_uscgen_clear_attach(pco_ctx *ctx,
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT,
       pco_nir_options(),
-      "clear_attach(%s, %u dwords, %u offset)",
+      "clear_attach(%s%s, %u dwords, %u offset)",
       props->uses_tile_buffer ? "tiled" : "register",
+      props->keep_output_regs ? ", keep output regs" : "",
       props->dword_count,
       props->offset);
 
@@ -1370,7 +1371,11 @@ pco_shader *pvr_uscgen_clear_attach(pco_ctx *ctx,
          nir_dma_st_tiled_pco(&b, addr_data, valid_mask);
       }
 
-      nir_dummy_load_store_pco(&b);
+      /* Run once for the samples of a pixel, the shader would give them all
+       * the output registers of one.
+       */
+      if (!props->keep_output_regs)
+         nir_dummy_load_store_pco(&b);
    } else {
       for (unsigned u = 0; u < props->dword_count; ++u) {
          nir_def *data =

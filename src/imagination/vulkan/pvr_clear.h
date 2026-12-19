@@ -35,7 +35,7 @@
 
 #define PVR_CLEAR_VERTEX_COUNT 4
 #define PVR_CLEAR_VERTEX_COORDINATES 3
-#define PVR_NUM_CLEAR_ATTACH_SHADERS 20U
+#define PVR_NUM_CLEAR_ATTACH_SHADERS 31U
 
 /* These can be used as offsets within a PVR_STATIC_CLEAR_PDS_STATE_COUNT dwords
  * sized array to get the respective state word.
@@ -131,6 +131,8 @@ struct pvr_device_static_clear_state {
    struct pvr_pds_clear_attachment_program_info {
       pvr_dev_addr_t texture_program_offset;
       pvr_dev_addr_t pixel_program_offset;
+      /* The pixel program that runs the shader once per sample. */
+      pvr_dev_addr_t sample_pixel_program_offset;
 
       uint32_t texture_program_pds_temps_count;
       /* Size in dwords. */

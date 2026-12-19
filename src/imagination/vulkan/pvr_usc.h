@@ -165,40 +165,58 @@ struct pvr_clear_attach_props {
    unsigned dword_count;
    unsigned offset;
    bool uses_tile_buffer;
+   /* For tile buffers: leave the output registers to an object run once per
+    * sample.
+    */
+   bool keep_output_regs;
 };
 
 pco_shader *pvr_uscgen_clear_attach(pco_ctx *ctx,
                                     struct pvr_clear_attach_props *props);
 
-#define INDEX(d_c, o, u_t_b, i)                           \
-   if (props->dword_count == d_c && props->offset == o && \
-       props->uses_tile_buffer == u_t_b)                  \
+#define INDEX(d_c, o, u_t_b, k_o_r, i)                                       \
+   if (props->dword_count == d_c && props->offset == o &&                    \
+       props->uses_tile_buffer == u_t_b && props->keep_output_regs == k_o_r) \
    return i
 
 inline static unsigned
 pvr_uscgen_clear_attach_index(struct pvr_clear_attach_props *props)
 {
-   INDEX(1, 0, false, 0);
-   INDEX(1, 1, false, 1);
-   INDEX(1, 2, false, 2);
-   INDEX(1, 3, false, 3);
-   INDEX(2, 0, false, 4);
-   INDEX(2, 1, false, 5);
-   INDEX(2, 2, false, 6);
-   INDEX(3, 0, false, 7);
-   INDEX(3, 1, false, 8);
-   INDEX(4, 0, false, 9);
+   INDEX(1, 0, false, false, 0);
+   INDEX(1, 1, false, false, 1);
+   INDEX(1, 2, false, false, 2);
+   INDEX(1, 3, false, false, 3);
+   INDEX(2, 0, false, false, 4);
+   INDEX(2, 1, false, false, 5);
+   INDEX(2, 2, false, false, 6);
+   INDEX(3, 0, false, false, 7);
+   INDEX(3, 1, false, false, 8);
+   INDEX(4, 0, false, false, 9);
 
-   INDEX(1, 0, true, 10);
-   INDEX(1, 1, true, 11);
-   INDEX(1, 2, true, 12);
-   INDEX(1, 3, true, 13);
-   INDEX(2, 0, true, 14);
-   INDEX(2, 1, true, 15);
-   INDEX(2, 2, true, 16);
-   INDEX(3, 0, true, 17);
-   INDEX(3, 1, true, 18);
-   INDEX(4, 0, true, 19);
+   INDEX(1, 0, true, false, 10);
+   INDEX(1, 1, true, false, 11);
+   INDEX(1, 2, true, false, 12);
+   INDEX(1, 3, true, false, 13);
+   INDEX(2, 0, true, false, 14);
+   INDEX(2, 1, true, false, 15);
+   INDEX(2, 2, true, false, 16);
+   INDEX(3, 0, true, false, 17);
+   INDEX(3, 1, true, false, 18);
+   INDEX(4, 0, true, false, 19);
+
+   INDEX(1, 0, true, true, 20);
+   INDEX(1, 1, true, true, 21);
+   INDEX(1, 2, true, true, 22);
+   INDEX(1, 3, true, true, 23);
+   INDEX(2, 0, true, true, 24);
+   INDEX(2, 1, true, true, 25);
+   INDEX(2, 2, true, true, 26);
+   INDEX(3, 0, true, true, 27);
+   INDEX(3, 1, true, true, 28);
+   INDEX(4, 0, true, true, 29);
+
+   /* Clears nothing, only touches the output registers. */
+   INDEX(0, 0, true, false, 30);
 
    UNREACHABLE("Invalid clear attachment shader properties.");
 }

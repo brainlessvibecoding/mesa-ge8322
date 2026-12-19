@@ -258,6 +258,7 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    uint32_t pds_texture_program_offsets[PVR_NUM_CLEAR_ATTACH_SHADERS];
    uint32_t pds_pixel_program_offsets[PVR_NUM_CLEAR_ATTACH_SHADERS];
+   uint32_t pds_sample_pixel_program_offsets[PVR_NUM_CLEAR_ATTACH_SHADERS];
    uint32_t usc_program_offsets[PVR_NUM_CLEAR_ATTACH_SHADERS];
    pco_shader *shaders[PVR_NUM_CLEAR_ATTACH_SHADERS];
    struct pvr_clear_attach_props props;
@@ -272,20 +273,33 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
       for (unsigned offset = 0; offset <= 3; ++offset) {
          for (unsigned uses_tile_buffer = 0; uses_tile_buffer <= 1;
               ++uses_tile_buffer) {
-            if (dword_count + offset > 4)
-               continue;
+            for (unsigned keep_output_regs = 0;
+                 keep_output_regs <= uses_tile_buffer;
+                 ++keep_output_regs) {
+               if (dword_count + offset > 4)
+                  continue;
 
-            props.dword_count = dword_count;
-            props.offset = offset;
-            props.uses_tile_buffer = uses_tile_buffer;
+               props.dword_count = dword_count;
+               props.offset = offset;
+               props.uses_tile_buffer = uses_tile_buffer;
+               props.keep_output_regs = keep_output_regs;
 
-            unsigned u = pvr_uscgen_clear_attach_index(&props);
-            shaders[u] =
-               pvr_uscgen_clear_attach(device->pdevice->pco_ctx, &props);
-            alloc_size += pco_shader_binary_size(shaders[u]);
+               unsigned u = pvr_uscgen_clear_attach_index(&props);
+               shaders[u] =
+                  pvr_uscgen_clear_attach(device->pdevice->pco_ctx, &props);
+               alloc_size += pco_shader_binary_size(shaders[u]);
+            }
          }
       }
    }
+
+   /* The program that only touches the output registers. */
+   props = (struct pvr_clear_attach_props){ .uses_tile_buffer = true };
+
+   unsigned touch_idx = pvr_uscgen_clear_attach_index(&props);
+   shaders[touch_idx] =
+      pvr_uscgen_clear_attach(device->pdevice->pco_ctx, &props);
+   alloc_size += pco_shader_binary_size(shaders[touch_idx]);
 
    result = pvr_bo_suballoc(&device->suballoc_usc,
                             alloc_size,
@@ -349,6 +363,10 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
 
       pds_pixel_program_offsets[u] = alloc_size;
       alloc_size += ALIGN_POT(program_size, pds_prog_alignment);
+
+      /* The same program running the shader once per sample. */
+      pds_sample_pixel_program_offsets[u] = alloc_size;
+      alloc_size += ALIGN_POT(program_size, pds_prog_alignment);
    }
 
    result = pvr_bo_suballoc(&device->suballoc_pds,
@@ -394,6 +412,22 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
          &pixel_shader_pds_program,
          (uint32_t *)(ptr + pds_pixel_program_offsets[u]));
 
+      /* In a multisampled render, a shader run once for the samples of a
+       * pixel gives them all the values of one in the output registers that
+       * it does not write.
+       */
+      pixel_shader_pds_program = (struct pvr_pds_kickusc_program){ 0 };
+
+      pvr_pds_setup_doutu(&pixel_shader_pds_program.usc_task_control,
+                          usc_upload_offset + usc_program_offsets[u],
+                          pco_shader_data(shaders[u])->common.temps,
+                          ROGUE_PDSINST_DOUTU_SAMPLE_RATE_FULL,
+                          false);
+
+      pvr_pds_generate_pixel_shader_program(
+         &pixel_shader_pds_program,
+         (uint32_t *)(ptr + pds_sample_pixel_program_offsets[u]));
+
       /* Setup the PDS program info. */
       pvr_pds_set_sizes_pixel_shader_sa_texture_data(&texture_pds_program,
                                                      dev_info);
@@ -404,6 +438,8 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
                PVR_DEV_ADDR(pds_upload_offset + pds_texture_program_offsets[u]),
             .pixel_program_offset =
                PVR_DEV_ADDR(pds_upload_offset + pds_pixel_program_offsets[u]),
+            .sample_pixel_program_offset = PVR_DEV_ADDR(
+               pds_upload_offset + pds_sample_pixel_program_offsets[u]),
 
             .texture_program_pds_temps_count = texture_pds_program.temps_used,
             .texture_program_data_size = texture_pds_program.data_size,

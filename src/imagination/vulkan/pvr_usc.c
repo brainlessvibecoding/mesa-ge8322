@@ -1230,6 +1230,11 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
          assert(var);
          unsigned chans = glsl_get_vector_elements(var->type);
 
+         /* A single sampled image gives every sample its pixel's value. */
+         const bool rt_msaa =
+            load_op->clears_loads_state.unresolved_msaa_mask &
+            BITFIELD_BIT(rt_idx);
+
          /* If this is for a rta then need to load the rta index and override
           * the texture address to the required layer.
           */
@@ -1258,9 +1263,9 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
             .nncoords = true,
             .coords = coords,
 
-            .sampler_dim = msaa ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D,
+            .sampler_dim = rt_msaa ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D,
 
-            .ms_index = msaa ? nir_load_sample_id(&b) : NULL,
+            .ms_index = rt_msaa ? nir_load_sample_id(&b) : NULL,
 
             .addr_lo = addr_override ? nir_channel(&b, addr_override, 0) : NULL,
             .addr_hi = addr_override ? nir_channel(&b, addr_override, 1) : NULL,

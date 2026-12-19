@@ -233,6 +233,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
       .EXT_multi_draw = true,
+      .EXT_multisampled_render_to_single_sampled = true,
       .EXT_mutable_descriptor_type = true,
       /* The texture unit of cores without image state v2 filters cube maps
        * seamlessly whatever the sampler says.
@@ -547,6 +548,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_multi_draw */
       .multiDraw = true,
+
+      /* VK_EXT_multisampled_render_to_single_sampled */
+      .multisampledRenderToSingleSampled = true,
 
       /* VK_EXT_mutable_descriptor_type */
       .mutableDescriptorType = true,

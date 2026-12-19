@@ -560,6 +560,24 @@ void pvr_GetPhysicalDeviceFormatProperties2(
       case VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT:
          pvr_get_drm_format_modifier_properties_list(pdevice, format, ext);
          break;
+      case VK_STRUCTURE_TYPE_SUBPASS_RESOLVE_PERFORMANCE_QUERY_EXT: {
+         VkSubpassResolvePerformanceQueryEXT *query = (void *)ext;
+         enum pvr_device_arch arch = pdevice->dev_info.ident.arch;
+         bool downscalable;
+
+         /* The samples of a format that the PBE can downscale stay on chip
+          * and are resolved as the tiles are written out; the others go
+          * through memory.
+          */
+         PVR_ARCH_DISPATCH_RET(format_is_pbe_downscalable,
+                               arch,
+                               downscalable,
+                               &pdevice->dev_info,
+                               format);
+         query->optimal = (optimal2 & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) &&
+                          downscalable;
+         break;
+      }
       default:
          vk_debug_ignored_stype(sType);
          break;

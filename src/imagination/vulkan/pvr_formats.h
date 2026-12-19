@@ -238,6 +238,8 @@ const uint8_t *
 pvr_get_format_swizzle_for_tpu(const struct util_format_description *desc);
 const uint8_t *pvr_get_format_swizzle(VkFormat vk_format);
 uint32_t pvr_rogue_get_pbe_accum_format(VkFormat vk_format);
+bool pvr_rogue_format_is_pbe_downscalable(const struct pvr_device_info *dev_info,
+                                           VkFormat vk_format);
 uint32_t pvr_get_pbe_accum_format_size_in_bytes(VkFormat vk_format);
 void pvr_get_hw_clear_color(VkFormat vk_format,
                             VkClearColorValue value,

@@ -1922,15 +1922,17 @@ static inline uint32_t pvr_dynamic_const_reg_advance(
 }
 
 /* Whether the transfer's positions are at the pixel corner, half a pixel short
- * of its centre: a single-sampled destination on cores that sample there. A
- * multisampled one has its samples at their own positions.
+ * of its centre: a single-sampled render on cores that sample there. A
+ * multisampled destination, or a resolve that the PBE downscales, renders
+ * every sample at its own position.
  */
 static bool
 pvr_tq_corner_sample_pos(const struct pvr_device_info *dev_info,
-                         const struct pvr_transfer_cmd *transfer_cmd)
+                         const struct pvr_transfer_cmd *transfer_cmd,
+                         const struct pvr_transfer_3d_state *state)
 {
    return PVR_HAS_FEATURE(dev_info, tq_corner_sample_pos) &&
-          transfer_cmd->dst.sample_count <= 1;
+          transfer_cmd->dst.sample_count <= 1 && !state->down_scale;
 }
 
 /** Scales coefficients for sampling. (non normalized). */
@@ -1992,7 +1994,8 @@ pvr_dma_texture_floats(const struct pvr_transfer_cmd *transfer_cmd,
              * is half a pixel short of the centre the mapping is for.
              */
             const float corner =
-               pvr_tq_corner_sample_pos(dev_info, transfer_cmd) ? 0.5f : 0.0f;
+               pvr_tq_corner_sample_pos(dev_info, transfer_cmd, state) ? 0.5f
+                                                                       : 0.0f;
 
             tmp = (float)(nums[i]) / (float)(denom[i]);
             mem_ptr[pvr_dynamic_const_reg_advance(sh_reg_layout, state)] =
@@ -3959,7 +3962,7 @@ pvr_isp_primitive_block(const struct pvr_device_info *dev_info,
 {
    struct pvr_transfer_3d_state *state = &prep_data->state;
    const bool corner_sample_pos =
-      pvr_tq_corner_sample_pos(dev_info, transfer_cmd);
+      pvr_tq_corner_sample_pos(dev_info, transfer_cmd, state);
    uint32_t num_isp_vertices = num_mappings * 4U;
    uint32_t num_tsp_vertices_per_isp_vert;
    uint32_t tsp_data_size_in_bytes;

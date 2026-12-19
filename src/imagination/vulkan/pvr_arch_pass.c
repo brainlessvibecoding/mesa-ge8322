@@ -48,18 +48,171 @@
 #include "vk_render_pass.h"
 #include "vk_util.h"
 
-static inline bool pvr_subpass_has_msaa_input_attachment(
-   struct pvr_render_subpass *subpass,
-   const VkRenderPassCreateInfo2 *pCreateInfo)
+static inline bool
+pvr_subpass_has_msaa_input_attachment(const struct pvr_render_pass *pass,
+                                      const struct pvr_render_subpass *subpass)
 {
    for (uint32_t i = 0; i < subpass->input_count; i++) {
       const uint32_t attachment = subpass->input_attachments[i].attachment_idx;
 
-      if (pCreateInfo->pAttachments[attachment].samples > 1)
+      if (attachment != VK_ATTACHMENT_UNUSED &&
+          pass->attachments[attachment].sample_count > 1) {
+         return true;
+      }
+   }
+
+   return false;
+}
+
+/* The samples a subpass renders its single sampled attachments with
+ * (VK_EXT_multisampled_render_to_single_sampled), or 0.
+ */
+static uint32_t pvr_subpass_msrtss_samples(const VkSubpassDescription2 *desc)
+{
+   const VkMultisampledRenderToSingleSampledInfoEXT *msrtss =
+      vk_find_struct_const(desc->pNext,
+                           MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT);
+
+   if (!msrtss || !msrtss->multisampledRenderToSingleSampledEnable ||
+       msrtss->rasterizationSamples < 2) {
+      return 0;
+   }
+
+   return msrtss->rasterizationSamples;
+}
+
+static inline bool
+pvr_is_msrtss_attachment(const VkRenderPassCreateInfo2 *pCreateInfo,
+                         uint32_t msrtss_samples,
+                         uint32_t index)
+{
+   return msrtss_samples && index != VK_ATTACHMENT_UNUSED &&
+          pCreateInfo->pAttachments[index].samples == VK_SAMPLE_COUNT_1_BIT;
+}
+
+/* Whether the subpass uses the attachment; preserving it is no use. */
+static bool pvr_subpass_uses_attachment(const VkSubpassDescription2 *desc,
+                                        uint32_t index)
+{
+   const VkSubpassDescriptionDepthStencilResolve *resolve_desc =
+      vk_find_struct_const(desc->pNext,
+                           SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE);
+
+   for (uint32_t i = 0; i < desc->colorAttachmentCount; i++) {
+      if (desc->pColorAttachments[i].attachment == index ||
+          (desc->pResolveAttachments &&
+           desc->pResolveAttachments[i].attachment == index)) {
+         return true;
+      }
+   }
+
+   for (uint32_t i = 0; i < desc->inputAttachmentCount; i++) {
+      if (desc->pInputAttachments[i].attachment == index)
+         return true;
+   }
+
+   if (desc->pDepthStencilAttachment &&
+       desc->pDepthStencilAttachment->attachment == index) {
+      return true;
+   }
+
+   return resolve_desc && resolve_desc->pDepthStencilResolveAttachment &&
+          resolve_desc->pDepthStencilResolveAttachment->attachment == index;
+}
+
+/* Whether the subpasses in [first, end) use the attachment. */
+static bool
+pvr_subpasses_use_attachment(const VkRenderPassCreateInfo2 *pCreateInfo,
+                             uint32_t first,
+                             uint32_t end,
+                             uint32_t index)
+{
+   for (uint32_t i = first; i < end; i++) {
+      if (pvr_subpass_uses_attachment(&pCreateInfo->pSubpasses[i], index))
          return true;
    }
 
    return false;
+}
+
+/* Whether the multisampled attachment of a subpass is resolved into the
+ * single sampled one: where the pass stores it, or a later subpass uses it.
+ */
+static bool pvr_msrtss_attachment_resolves(
+   const VkRenderPassCreateInfo2 *pCreateInfo,
+   const struct pvr_render_pass_attachment *src_attachment,
+   uint32_t subpass_idx)
+{
+   if (src_attachment->store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+       ((src_attachment->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+        src_attachment->stencil_store_op == VK_ATTACHMENT_STORE_OP_STORE)) {
+      return true;
+   }
+
+   return pvr_subpasses_use_attachment(pCreateInfo,
+                                       subpass_idx + 1,
+                                       pCreateInfo->subpassCount,
+                                       src_attachment->index);
+}
+
+/* Sets up the multisampled attachment msrtss_idx through which the subpass
+ * renders to the single sampled attachment index with samples samples: it
+ * starts as the attachment does where the subpass uses the attachment first,
+ * and loads it otherwise, and is not stored itself.
+ */
+static uint32_t
+pvr_init_msrtss_attachment(struct pvr_render_pass *pass,
+                           const VkRenderPassCreateInfo2 *pCreateInfo,
+                           uint32_t subpass_idx,
+                           uint32_t index,
+                           uint32_t samples,
+                           uint32_t msrtss_idx)
+{
+   struct pvr_render_pass_attachment *attachment =
+      &pass->attachments[msrtss_idx];
+
+   *attachment = pass->attachments[index];
+   attachment->sample_count = samples;
+   attachment->index = msrtss_idx;
+   attachment->msrtss_src = index;
+   attachment->store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   attachment->stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+
+   if (pvr_subpasses_use_attachment(pCreateInfo, 0, subpass_idx, index)) {
+      attachment->load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      if (attachment->aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+         attachment->stencil_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+   }
+
+   pass->max_sample_count = MAX2(pass->max_sample_count, samples);
+
+   return msrtss_idx;
+}
+
+/* The attachment through which the subpass renders to the attachment index. */
+static uint32_t pvr_subpass_attachment(const struct pvr_render_pass *pass,
+                                       const struct pvr_render_subpass *subpass,
+                                       uint32_t index)
+{
+   if (!subpass->msrtss || index == VK_ATTACHMENT_UNUSED)
+      return index;
+
+   for (uint32_t i = 0; i < subpass->color_count; i++) {
+      const uint32_t color_idx = subpass->color_attachments[i];
+
+      if (color_idx != VK_ATTACHMENT_UNUSED &&
+          pass->attachments[color_idx].msrtss_src == index) {
+         return color_idx;
+      }
+   }
+
+   if (subpass->depth_stencil_attachment != VK_ATTACHMENT_UNUSED &&
+       pass->attachments[subpass->depth_stencil_attachment].msrtss_src ==
+          index) {
+      return subpass->depth_stencil_attachment;
+   }
+
+   return index;
 }
 
 static bool pvr_is_subpass_initops_flush_needed(
@@ -142,6 +295,23 @@ static inline bool pvr_has_output_register_writes(
    return false;
 }
 
+/* Whether a render loads an attachment from a multisampled image: one with
+ * more samples than the single sampled attachment it renders to loads that
+ * unless it has an image of its own.
+ */
+static bool pvr_attachment_loads_samples(const struct pvr_render_pass *pass,
+                                         uint32_t index)
+{
+   const struct pvr_render_pass_attachment *attachment =
+      &pass->attachments[index];
+
+   if (attachment->sample_count == 1)
+      return false;
+
+   return attachment->msrtss_src == VK_ATTACHMENT_UNUSED ||
+          pass->hw_setup->surface_allocate[index];
+}
+
 /* TODO: pvr_subpass_load_op_init() and pvr_render_load_op_init() are quite
  * similar. See if we can dedup them?
  */
@@ -202,7 +372,7 @@ pvr_subpass_load_op_init(struct pvr_device *device,
       load_op->clears_loads_state.dest_vk_format[i] =
          pass->attachments[attachment_idx].vk_format;
 
-      if (pass->attachments[attachment_idx].sample_count > 1)
+      if (pvr_attachment_loads_samples(pass, attachment_idx))
          load_op->clears_loads_state.unresolved_msaa_mask |= BITFIELD_BIT(i);
 
       if (hw_subpass->color_initops[i] == VK_ATTACHMENT_LOAD_OP_LOAD ||
@@ -313,7 +483,7 @@ static VkResult pvr_render_load_op_init(
       load_op->clears_loads_state.dest_vk_format[i] =
          pass->attachments[color_init->index].vk_format;
 
-      if (pass->attachments[color_init->index].sample_count > 1)
+      if (pvr_attachment_loads_samples(pass, color_init->index))
          load_op->clears_loads_state.unresolved_msaa_mask |= BITFIELD_BIT(i);
 
       multiview_load_op_should_be_clear =
@@ -1007,12 +1177,37 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
 
    alloc = pAllocator ? pAllocator : &device->vk.alloc;
 
+   /* A multisampled attachment for each single sampled one of a subpass that
+    * renders to them with more samples.
+    */
+   uint32_t msrtss_attachment_count = 0;
+   for (uint32_t i = 0; i < pCreateInfo->subpassCount; i++) {
+      const VkSubpassDescription2 *desc = &pCreateInfo->pSubpasses[i];
+      const uint32_t msrtss_samples = pvr_subpass_msrtss_samples(desc);
+
+      for (uint32_t j = 0; j < desc->colorAttachmentCount; j++) {
+         if (pvr_is_msrtss_attachment(pCreateInfo,
+                                      msrtss_samples,
+                                      desc->pColorAttachments[j].attachment)) {
+            msrtss_attachment_count++;
+         }
+      }
+
+      if (desc->pDepthStencilAttachment &&
+          pvr_is_msrtss_attachment(
+             pCreateInfo,
+             msrtss_samples,
+             desc->pDepthStencilAttachment->attachment)) {
+         msrtss_attachment_count++;
+      }
+   }
+
    VK_MULTIALLOC(ma);
    vk_multialloc_add(&ma, &pass, __typeof__(*pass), 1);
    vk_multialloc_add(&ma,
                      &attachments,
                      __typeof__(*attachments),
-                     pCreateInfo->attachmentCount);
+                     pCreateInfo->attachmentCount + msrtss_attachment_count);
    vk_multialloc_add(&ma,
                      &subpasses,
                      __typeof__(*subpasses),
@@ -1025,7 +1220,9 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
       const VkSubpassDescription2 *desc = &pCreateInfo->pSubpasses[i];
       subpass_attachment_count +=
          desc->colorAttachmentCount +
-         (desc->pResolveAttachments ? desc->colorAttachmentCount : 0);
+         (desc->pResolveAttachments || pvr_subpass_msrtss_samples(desc)
+             ? desc->colorAttachmentCount
+             : 0);
       subpass_input_attachment_count += desc->inputAttachmentCount;
       subpass_preserve_attachment_count += desc->preserveAttachmentCount;
    }
@@ -1056,14 +1253,16 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
 
    vk_object_base_init(&device->vk, &pass->base, VK_OBJECT_TYPE_RENDER_PASS);
    pass->id = p_atomic_inc_return(&device->render_pass_id);
-   pass->attachment_count = pCreateInfo->attachmentCount;
+   pass->attachment_count =
+      pCreateInfo->attachmentCount + msrtss_attachment_count;
+   pass->user_attachment_count = pCreateInfo->attachmentCount;
    pass->attachments = attachments;
    pass->subpass_count = pCreateInfo->subpassCount;
    pass->subpasses = subpasses;
    pass->max_sample_count = 1;
 
    /* Copy attachment descriptions. */
-   for (uint32_t i = 0; i < pass->attachment_count; i++) {
+   for (uint32_t i = 0; i < pass->user_attachment_count; i++) {
       const VkAttachmentDescription2 *desc = &pCreateInfo->pAttachments[i];
       struct pvr_render_pass_attachment *attachment = &pass->attachments[i];
 
@@ -1082,6 +1281,7 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
       attachment->vk_format = desc->format;
       attachment->sample_count = desc->samples;
       attachment->index = i;
+      attachment->msrtss_src = VK_ATTACHMENT_UNUSED;
 
       /* On cores without gs_rta_support, PBE resolves might depend on writes
        * that occur within the deferred RTA clears that happen after the PBE has
@@ -1119,12 +1319,15 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
     * need to re-walk the dependencies array later to fill the per-subpass
     * dependencies lists in.
     */
+   uint32_t next_msrtss_attachment = pass->user_attachment_count;
    for (uint32_t i = 0; i < pass->subpass_count; i++) {
       const VkSubpassDescription2 *desc = &pCreateInfo->pSubpasses[i];
       struct pvr_render_subpass *subpass = &pass->subpasses[i];
       const VkSubpassDescriptionDepthStencilResolve *resolve_desc =
          vk_find_struct_const(desc->pNext,
                               SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE);
+      const uint32_t msrtss_samples = pvr_subpass_msrtss_samples(desc);
+      uint32_t msrtss_ds_src = VK_ATTACHMENT_UNUSED;
 
       subpass->pipeline_bind_point = desc->pipelineBindPoint;
       subpass->view_mask = desc->viewMask;
@@ -1149,6 +1352,17 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
       if (desc->pDepthStencilAttachment) {
          uint32_t index = desc->pDepthStencilAttachment->attachment;
 
+         if (pvr_is_msrtss_attachment(pCreateInfo, msrtss_samples, index)) {
+            msrtss_ds_src = index;
+            index = pvr_init_msrtss_attachment(pass,
+                                               pCreateInfo,
+                                               i,
+                                               index,
+                                               msrtss_samples,
+                                               next_msrtss_attachment++);
+            subpass->msrtss = true;
+         }
+
          if (index != VK_ATTACHMENT_UNUSED)
             subpass->sample_count = pass->attachments[index].sample_count;
 
@@ -1159,7 +1373,28 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
 
       subpass->depth_stencil_resolve_attachment = VK_ATTACHMENT_UNUSED;
 
-      if (resolve_desc) {
+      if (msrtss_ds_src != VK_ATTACHMENT_UNUSED) {
+         const struct pvr_render_pass_attachment *src_attachment =
+            &pass->attachments[msrtss_ds_src];
+
+         if (pvr_msrtss_attachment_resolves(pCreateInfo, src_attachment, i)) {
+            if (src_attachment->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+               subpass->depth_resolve_mode =
+                  resolve_desc && resolve_desc->depthResolveMode
+                     ? resolve_desc->depthResolveMode
+                     : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+            }
+
+            if (src_attachment->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+               subpass->stencil_resolve_mode =
+                  resolve_desc && resolve_desc->stencilResolveMode
+                     ? resolve_desc->stencilResolveMode
+                     : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+            }
+
+            subpass->depth_stencil_resolve_attachment = msrtss_ds_src;
+         }
+      } else if (resolve_desc) {
          uint32_t index = VK_ATTACHMENT_UNUSED;
 
          if (resolve_desc->pDepthStencilResolveAttachment)
@@ -1197,6 +1432,19 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
             if (subpass->color_attachments[j] == VK_ATTACHMENT_UNUSED)
                continue;
 
+            if (pvr_is_msrtss_attachment(pCreateInfo,
+                                         msrtss_samples,
+                                         subpass->color_attachments[j])) {
+               subpass->color_attachments[j] =
+                  pvr_init_msrtss_attachment(pass,
+                                             pCreateInfo,
+                                             i,
+                                             subpass->color_attachments[j],
+                                             msrtss_samples,
+                                             next_msrtss_attachment++);
+               subpass->msrtss = true;
+            }
+
             if (subpass->sample_count == VK_SAMPLE_COUNT_FLAG_BITS_MAX_ENUM) {
                uint32_t index;
                index = subpass->color_attachments[j];
@@ -1206,15 +1454,30 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
       }
 
       if (subpass->sample_count == VK_SAMPLE_COUNT_FLAG_BITS_MAX_ENUM)
-         subpass->sample_count = VK_SAMPLE_COUNT_1_BIT;
+         subpass->sample_count = MAX2(msrtss_samples, VK_SAMPLE_COUNT_1_BIT);
 
-      if (desc->pResolveAttachments) {
+      if (desc->pResolveAttachments || msrtss_samples) {
          subpass->resolve_attachments = subpass_attachments;
          subpass_attachments += subpass->color_count;
 
          for (uint32_t j = 0; j < subpass->color_count; j++) {
+            const uint32_t index = subpass->color_attachments[j];
+
             subpass->resolve_attachments[j] =
-               desc->pResolveAttachments[j].attachment;
+               desc->pResolveAttachments
+                  ? desc->pResolveAttachments[j].attachment
+                  : VK_ATTACHMENT_UNUSED;
+
+            if (index == VK_ATTACHMENT_UNUSED ||
+                pass->attachments[index].msrtss_src == VK_ATTACHMENT_UNUSED) {
+               continue;
+            }
+
+            const struct pvr_render_pass_attachment *src_attachment =
+               &pass->attachments[pass->attachments[index].msrtss_src];
+
+            if (pvr_msrtss_attachment_resolves(pCreateInfo, src_attachment, i))
+               subpass->resolve_attachments[j] = src_attachment->index;
          }
       }
 
@@ -1224,8 +1487,13 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
          subpass_input_attachments += subpass->input_count;
 
          for (uint32_t j = 0; j < subpass->input_count; j++) {
+            /* The attachment a subpass renders to with more samples is read
+             * with them.
+             */
             subpass->input_attachments[j].attachment_idx =
-               desc->pInputAttachments[j].attachment;
+               pvr_subpass_attachment(pass,
+                                      subpass,
+                                      desc->pInputAttachments[j].attachment);
             subpass->input_attachments[j].aspect_mask =
                desc->pInputAttachments[j].aspectMask;
          }
@@ -1255,6 +1523,8 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
       subpass->index = i;
    }
 
+   assert(next_msrtss_attachment == pass->attachment_count);
+
    /* Compute dependencies and populate dep_list and flush_on_dep. */
    for (uint32_t i = 0; i < pCreateInfo->dependencyCount; i++) {
       const VkSubpassDependency2 *dep = &pCreateInfo->pDependencies[i];
@@ -1275,7 +1545,7 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
 
          subpass->dep_list[subpass->dep_count] = dep->srcSubpass;
          if (dst_has_resolve || src_has_resolve ||
-             pvr_subpass_has_msaa_input_attachment(subpass, pCreateInfo) ||
+             pvr_subpass_has_msaa_input_attachment(pass, subpass) ||
              !is_dep_fb_local) {
             subpass->flush_on_dep[subpass->dep_count] = true;
          }

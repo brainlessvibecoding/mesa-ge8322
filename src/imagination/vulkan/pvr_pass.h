@@ -50,6 +50,14 @@ struct pvr_render_pass_attachment {
 
    uint32_t resolve_target;
    uint32_t index;
+
+   /* For the multisampled attachment through which a subpass renders to a
+    * single sampled attachment of the pass with more samples
+    * (VK_EXT_multisampled_render_to_single_sampled), that attachment; it
+    * loads from it at the start of the subpass and is resolved into it at the
+    * end. VK_ATTACHMENT_UNUSED for the others.
+    */
+   uint32_t msrtss_src;
 };
 
 struct pvr_render_attachment {
@@ -98,6 +106,13 @@ struct pvr_render_subpass {
 
    /* View mask for multiview. */
    uint32_t view_mask;
+
+   /* Renders to single sampled attachments with sample_count samples, through
+    * multisampled attachments of its own (pvr_render_pass_attachment::
+    * msrtss_src): in a hardware render of its own, which loads and resolves
+    * them.
+    */
+   bool msrtss;
 };
 
 struct pvr_render_pass {
@@ -110,6 +125,12 @@ struct pvr_render_pass {
 
    /* Saved information from pCreateInfo. */
    uint32_t attachment_count;
+
+   /* The attachments of pCreateInfo, those of a framebuffer, come first; the
+    * multisampled ones of subpasses that render to single sampled attachments
+    * with more samples follow them.
+    */
+   uint32_t user_attachment_count;
 
    struct pvr_render_pass_attachment *attachments;
 

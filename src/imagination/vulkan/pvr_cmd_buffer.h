@@ -134,6 +134,16 @@ struct pvr_color_attachment_output_map {
    uint32_t index_resolve;
 };
 
+/* The multisampled image in memory of a single sampled attachment that a
+ * render renders to with more samples: it holds the samples from the load to
+ * the store, and the resolve writes them into the attachment.
+ */
+struct pvr_msrtss_image {
+   VkImage image;
+   VkDeviceMemory memory;
+   VkImageView view;
+};
+
 struct pvr_dynamic_render_info {
    /* Inputs */
    struct pvr_render_pass_attachment *attachments;
@@ -799,6 +809,12 @@ struct pvr_cmd_buffer {
     * the sub commands of a render share it, and it goes at the reset.
     */
    struct util_dynarray dynamic_render_infos;
+
+   /* Multisampled images of the attachments that renders render to with more
+    * samples than they have and keep in memory (struct pvr_msrtss_image),
+    * freed at the reset.
+    */
+   struct util_dynarray msrtss_images;
 
    struct list_head sub_cmds;
 

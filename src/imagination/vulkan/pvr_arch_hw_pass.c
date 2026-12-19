@@ -1832,6 +1832,17 @@ err_free_alloc:
 }
 
 static bool
+pvr_render_has_msrtss_subpass(const struct pvr_renderpass_context *ctx)
+{
+   for (uint32_t i = 0U; i < ctx->hw_render->subpass_count; i++) {
+      if (ctx->subpasses[i].input_subpass->msrtss)
+         return true;
+   }
+
+   return false;
+}
+
+static bool
 pvr_can_combine_with_render(const struct pvr_device_info *dev_info,
                             struct pvr_renderpass_context *ctx,
                             struct pvr_render_subpass *subpass,
@@ -1848,6 +1859,14 @@ pvr_can_combine_with_render(const struct pvr_device_info *dev_info,
 
    if (ctx->hw_render && (ctx->hw_render->view_mask != subpass->view_mask))
       return false;
+
+   /* A subpass that renders to single sampled attachments with more samples
+    * loads them at the start of its render and resolves them at its end.
+    */
+   if (ctx->hw_render &&
+       (subpass->msrtss || pvr_render_has_msrtss_subpass(ctx))) {
+      return false;
+   }
 
    /* The hardware doesn't support replicating the stencil, so we need to store
     * the depth to memory if a stencil attachment is used as an input

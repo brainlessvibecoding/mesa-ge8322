@@ -1,3 +1,21 @@
+Unofficial: Mesa for the PowerVR GE8322
+=======================================
+
+This is not the Mesa project, and the Mesa developers do not support it. Branch
+``c01`` is Mesa main at ``3aa062edcdf`` (2026-11-21) with 76 commits that run
+Mesa's open-source PowerVR driver on the Imagination GE8322 of the Unisoc
+SC9863A, the GPU of the Nokia C01 Plus phone, on 32-bit ARM with musl (Alpine
+Linux). On that phone this tree gives Vulkan 1.3, and through Zink OpenGL 4.0
+and OpenGL ES 3.2. The GPU needs Imagination's firmware, which is not here.
+
+The commits were written with an AI coding assistant, and each says so in its
+trailers. The PowerVR driver's maintainers take no LLM-generated code
+(``src/imagination/README.md``), so these commits are kept here rather than
+sent to Mesa. Please do not report problems with this branch to Mesa: open an
+issue in this repository instead.
+
+The licences are Mesa's (``docs/license.rst``).
+
 `Mesa <https://mesa3d.org>`_ - The 3D Graphics Library
 ======================================================
 

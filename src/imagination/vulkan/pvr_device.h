@@ -283,6 +283,9 @@ struct pvr_device {
       uint32_t unused_count;
    } render_target_sets;
 
+   /* os_time_get_nano() of the last vkTrimCommandPool(). */
+   int64_t last_trim;
+
    /* The last pvr_render_pass::id handed out. */
    uint64_t render_pass_id;
 

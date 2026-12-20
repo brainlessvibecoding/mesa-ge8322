@@ -66,6 +66,8 @@
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "vk_device_memory.h"
 #include "vk_extensions.h"
@@ -390,13 +392,27 @@ pvr_GetMemoryFdPropertiesKHR(VkDevice _device,
    }
 }
 
+/* Trims closer together than this keep what the device keeps for all pools. */
+#define PVR_DEVICE_TRIM_INTERVAL_NS (1000ll * 1000ll * 1000ll)
+
 void pvr_TrimCommandPool(VkDevice _device,
                          VkCommandPool commandPool,
                          VkCommandPoolTrimFlags flags)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
+   const int64_t now = os_time_get_nano();
 
    vk_common_TrimCommandPool(_device, commandPool, flags);
+
+   /* An application may trim between two frames: Zink does when it has had
+    * nothing to submit twice in a row, which a Wayland compositor on it does
+    * after every frame. The render state the next frame needs would then be
+    * made again, scratch buffer included, at every frame. One that has
+    * stopped drawing trims further apart, or once.
+    */
+   if (now - p_atomic_xchg(&device->last_trim, now) <
+       PVR_DEVICE_TRIM_INTERVAL_NS)
+      return;
 
    /* The pools' command buffers sub-allocate from the device's sub-allocators,
     * which keep the buffer objects they freed for the next command buffers.
